@@ -28,6 +28,7 @@ async fn main() -> Result<()> {
         anyhow::bail!("root required");
     }
 
+
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         anyhow::bail!("usage: anticheat <game_binary> [args...]");
@@ -160,6 +161,7 @@ async fn main() -> Result<()> {
     // eBPF registers into PROTECTED_PROCS when it observes exec (with start_time)
     info!("game pid={} spawned", game_pid);
 
+
     let ring_buf: RingBuf<MapData> = RingBuf::try_from(
         bpf.take_map("EVENTS").context("EVENTS not found")?,
     )?;
@@ -189,18 +191,23 @@ async fn main() -> Result<()> {
             result = async_fd.readable_mut() => {
                 let mut guard: AsyncFdReadyMutGuard<'_, RingBuf<MapData>> = result?;
                 let rb = guard.get_inner_mut();
+                let mut events: Vec<PtraceEvent> = Vec::new();
                 while let Some(item) = rb.next() {
                     let item: &[u8] = &item;
                     if item.len() >= core::mem::size_of::<PtraceEvent>() {
                         // Safety: the eBPF side wrote this as a PtraceEvent
-                        let ev = unsafe { &*(item.as_ptr() as *const PtraceEvent) };
-                        info!(
-                            "ptrace blocked: caller_pid={} -> target_pid={}",
-                            ev.caller_pid, ev.target_pid
-                        );
+                        events.push(unsafe { *(item.as_ptr() as *const PtraceEvent) });
                     }
                 }
                 guard.clear_ready();
+                drop(guard);
+
+                for ev in events {
+                    info!(
+                        "ptrace blocked: caller_pid={} -> target_pid={}",
+                        ev.caller_pid, ev.target_pid
+                    );
+                }
             }
         }
     }
