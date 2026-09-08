@@ -166,12 +166,15 @@ static unsigned int check_shims(void)
 
 struct prog_rec {
 	u32 id;
+	u32 type;
 	u32 jited_len;
 	unsigned long func;
 	unsigned long vpage;	/* virtual page the JIT image starts in */
 	char name[BPF_OBJ_NAME_LEN];
+	u8 tag[BPF_TAG_SIZE];	/* the kernel's own id for the bytecode, as bpftool prints it */
 	u8 hash[SHA256_DIGEST_SIZE];
 	bool hashed;
+	bool gone_reported;
 };
 
 /*
@@ -245,7 +248,9 @@ static int collect_prog(int id, void *p, void *data)
 
 	r = &recs[st->recorded++];
 	r->id = prog->aux ? prog->aux->id : 0;
+	r->type = prog->type;
 	r->jited_len = prog->jited_len;
+	memcpy(r->tag, prog->tag, sizeof(r->tag));
 	r->func = (unsigned long)prog->bpf_func;
 	r->vpage = r->func >> PAGE_SHIFT;
 	if (prog->aux)
@@ -466,6 +471,16 @@ static unsigned int compare_ksyms(void)
 			bad++;
 			pr_warn("anticheat: %s length %lu -> %lu\n", b->name,
 				b->end - b->start, cur->end - cur->start);
+		} else if (!b->hashed) {
+			/* Folded in by the new-program pass below, which runs outside
+			 * the RCU section and so cannot hash anything itself. The first
+			 * scan that finds the range still where it was establishes the
+			 * baseline hash; comparing before that would flag every newly
+			 * seen program as changed forever. */
+			if (cur->hashed) {
+				memcpy(b->hash, cur->hash, SHA256_DIGEST_SIZE);
+				b->hashed = true;
+			}
 		} else if (cur->hashed &&
 			   memcmp(cur->hash, b->hash, SHA256_DIGEST_SIZE) != 0) {
 			bad++;
@@ -512,7 +527,7 @@ static int baseline_ksyms(void)
 static void compare_with_baseline(s64 scan_us)
 {
 	unsigned int i, j;
-	unsigned int changed = 0, moved = 0, gone = 0;
+	unsigned int changed = 0, moved = 0, gone = 0, appeared = 0;
 	unsigned int hooks = check_shims();
 	unsigned int tramps;
 
@@ -530,11 +545,18 @@ static void compare_with_baseline(s64 scan_us)
 			}
 
 		if (!cur) {
-			gone++;
-			pr_warn("anticheat: prog id=%u (%s) is gone\n",
-				b->id, b->name);
+			/* Once, not every scan: programs come and go in ordinary
+			 * operation -- systemd loads one per service start -- and a
+			 * fact repeated every few seconds is noise, not a report. */
+			if (!b->gone_reported) {
+				b->gone_reported = true;
+				gone++;
+				pr_warn("anticheat: prog id=%u (%s) is gone\n",
+					b->id, b->name);
+			}
 			continue;
 		}
+		b->gone_reported = false;
 
 		if (cur->func != b->func) {
 			moved++;
@@ -547,6 +569,16 @@ static void compare_with_baseline(s64 scan_us)
 			changed++;
 			pr_warn("anticheat: prog id=%u (%s) jited_len %u -> %u\n",
 				b->id, b->name, b->jited_len, cur->jited_len);
+		} else if (!b->hashed) {
+			/* Folded in by the new-program pass below, which runs outside
+			 * the RCU section and so cannot hash anything itself. The first
+			 * scan that finds the range still where it was establishes the
+			 * baseline hash; comparing before that would flag every newly
+			 * seen program as changed forever. */
+			if (cur->hashed) {
+				memcpy(b->hash, cur->hash, SHA256_DIGEST_SIZE);
+				b->hashed = true;
+			}
 		} else if (cur->hashed &&
 			   memcmp(cur->hash, b->hash, SHA256_DIGEST_SIZE) != 0) {
 			changed++;
@@ -555,10 +587,42 @@ static void compare_with_baseline(s64 scan_us)
 		}
 	}
 
-	if (changed || moved || gone || hooks || tramps)
-		pr_warn("anticheat: integrity scan: %u changed, %u moved, %u gone, %u hook entr%s, %u tramp (of %u baselined, %lldus)\n",
+	/*
+	 * Programs that were not loaded when the baseline was taken. Watching what
+	 * gets loaded is the whole of what commercial anti-cheats manage against an
+	 * attacker who already has kernel access -- none of them stop the reads
+	 * themselves, they enumerate the code that arrived and let a server decide.
+	 * On Windows that means digging through PiDDBCacheTable and MmUnloadedDrivers
+	 * for traces; prog_idr is the kernel's own primary record, so the same thing
+	 * is a walk that is already happening every few seconds.
+	 *
+	 * Reported once and then folded into the baseline: without that, a program
+	 * systemd loaded for one service start would repeat forever, and folding it
+	 * in also puts it under the same integrity checks as everything else.
+	 */
+	for (i = 0; i < rec_count && baseline_count < MAX_RECS; i++) {
+		struct prog_rec *cur = &recs[i];
+		bool known = false;
+
+		for (j = 0; j < baseline_count; j++)
+			if (baseline[j].id == cur->id) {
+				known = true;
+				break;
+			}
+		if (known)
+			continue;
+
+		appeared++;
+		pr_warn("anticheat: new BPF prog id=%u (%s) type=%u tag=%*phN len=%u at %px\n",
+			cur->id, cur->name, cur->type, (int)sizeof(cur->tag),
+			cur->tag, cur->jited_len, (void *)cur->func);
+		baseline[baseline_count++] = *cur;
+	}
+
+	if (changed || moved || gone || hooks || tramps || appeared)
+		pr_warn("anticheat: integrity scan: %u changed, %u moved, %u gone, %u hook entr%s, %u tramp, %u new (of %u baselined, %lldus)\n",
 			changed, moved, gone, hooks, hooks == 1 ? "y" : "ies",
-			tramps, baseline_count, scan_us);
+			tramps, appeared, baseline_count, scan_us);
 	else
 		/* A clean scan every few seconds would drown dmesg, so only
 		 * anomalies are logged at info level or above. */
