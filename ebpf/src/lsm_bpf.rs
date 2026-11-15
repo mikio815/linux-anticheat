@@ -24,15 +24,10 @@ pub fn bpf_hook(ctx: LsmContext) -> i32 {
 }
 
 unsafe fn try_bpf(ctx: LsmContext) -> Result<i32, i64> {
+    // No accumulated-retval read: the chain stops at the first non-zero, so it is
+    // always 0 here (tests/lsm_chain), and its slot moved from arg 3 (6.8) to
+    // arg 4 (7.1) when `bool kernel` was added -- arg(4) does not load on 6.8.
     let cmd: u32 = ctx.arg(0);
-    // Read as i64: an i32 read makes aya emit a zero-extending truncation,
-    // which turns a negative errno into a large positive value and loses the
-    // [-4095, 0] range the verifier tracks for this argument. Kernel 7.1
-    // rejects the resulting return value; older verifiers let it through.
-    let retval: i64 = ctx.arg(3);
-    if retval != 0 {
-        return Ok(-1); // something already denied; keep it denied
-    }
 
     // attr is already a kernel copy, and the verifier types this argument as
     // PTR_TO_BTF_ID for union bpf_attr, so the fields below are plain loads.

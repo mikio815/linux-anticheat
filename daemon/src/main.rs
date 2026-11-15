@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
-use aya::maps::{loaded_maps, HashMap, MapData, RingBuf};
-use aya::programs::loaded_links;
+use aya::maps::{HashMap, MapData, RingBuf};
 use log::{info, warn};
 use tokio::io::unix::{AsyncFd, AsyncFdReadyMutGuard};
 use tokio::process::Command;
@@ -47,7 +46,8 @@ async fn main() -> Result<()> {
     let game_binary = &args[1];
     let game_args = &args[2..];
 
-    let mut bpf = loader::load(OBJ)?;
+    let mut loaded = loader::load(OBJ)?;
+    let bpf = &mut loaded.bpf;
 
     // Game protection: eBPF auto-registers into PROTECTED_PROCS when it observes exec.
     // The daemon only writes its own tgid into WATCH_TGIDS to trigger it.
@@ -62,69 +62,6 @@ async fn main() -> Result<()> {
     let mut monitor_tgids: HashMap<MapData, u32, ProtFlags> = HashMap::try_from(
         bpf.take_map("MONITOR_TGIDS").context("MONITOR_TGIDS not found")?,
     )?;
-
-    // Collect all of the anti-cheat's program IDs
-    let our_prog_ids: Vec<u32> = [
-        "ptrace_access_check",
-        "ptrace_traceme",
-        "file_mprotect",
-        "mmap_file",
-        "task_kill",
-        "bpf_hook",
-        "sched_process_exec",
-    ]
-    .iter()
-    .filter_map(|name| {
-        bpf.program(name)
-            .and_then(|p| p.info().ok())
-            .map(|info| info.id())
-    })
-    .collect();
-
-    // Walk all kernel links via loaded_links() and protect those bound to our programs
-    let mut protected_links: HashMap<MapData, u32, ProtFlags> = HashMap::try_from(
-        bpf.take_map("PROTECTED_LINKS").context("PROTECTED_LINKS not found")?,
-    )?;
-    for link_info in loaded_links().flatten() {
-        if our_prog_ids.contains(&link_info.program_id()) {
-            let link_id = link_info.id();
-            protected_links.insert(link_id, ProtFlags::present(), 0)?;
-            info!("link id={} protected", link_id);
-        }
-    }
-
-    // Register our prog IDs as FD-guard targets (deny BPF_PROG_GET_FD_BY_ID)
-    let mut protected_progs: HashMap<MapData, u32, ProtFlags> = HashMap::try_from(
-        bpf.take_map("PROTECTED_PROGS").context("PROTECTED_PROGS not found")?,
-    )?;
-    for id in &our_prog_ids {
-        protected_progs.insert(*id, ProtFlags::present(), 0)?;
-        info!("prog id={} protected", id);
-    }
-
-    // Register our map IDs as FD-guard targets (deny BPF_MAP_GET_FD_BY_ID).
-    // This stops an attacker from getting an FD for maps like PROTECTED_PROCS by ID and tampering.
-    const OUR_MAPS: &[&str] = &[
-        "EVENTS",
-        "PROTECTED_PROCS",
-        "PROTECTED_TGIDS",
-        "MONITOR_TGIDS",
-        "WATCH_TGIDS",
-        "PROTECTED_LINKS",
-        "PROTECTED_PROGS",
-        "PROTECTED_MAPS",
-        "MAP_FULL_REPORTED",
-    ];
-    let mut protected_maps: HashMap<MapData, u32, ProtFlags> = HashMap::try_from(
-        bpf.take_map("PROTECTED_MAPS").context("PROTECTED_MAPS not found")?,
-    )?;
-    for map_info in loaded_maps().flatten() {
-        if map_info.name_as_str().is_some_and(|n| OUR_MAPS.contains(&n)) {
-            let id = map_info.id();
-            protected_maps.insert(id, ProtFlags::present(), 0)?;
-            info!("map id={} protected", id);
-        }
-    }
 
     // Write before spawn: the game is the daemon's child, so on exec eBPF registers it
     // if the parent tgid is in WATCH_TGIDS (eliminates the registration race window)
