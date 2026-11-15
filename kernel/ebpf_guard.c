@@ -11,17 +11,22 @@
 #include <linux/bpf.h>
 #include <linux/filter.h>
 #include <linux/idr.h>
+#include <linux/jiffies.h>
+#include <linux/kallsyms.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/random.h>
 #include <linux/rculist.h>
 #include <linux/rcupdate.h>
+#include <linux/slab.h>
 #include <linux/workqueue.h>
 
 #include "anticheat.h"
 
 static unsigned int scan_interval_sec = 5;
-module_param(scan_interval_sec, uint, 0644);
+/* Load-time only. No sysfs node: a writable one let root stop the scans
+ * without a trace, and a read-only one is chmod-able by root. */
+module_param(scan_interval_sec, uint, 0);
 MODULE_PARM_DESC(scan_interval_sec, "mean seconds between integrity scans (0 disables)");
 
 /*
@@ -30,7 +35,7 @@ MODULE_PARM_DESC(scan_interval_sec, "mean seconds between integrity scans (0 dis
  * two scans, and nothing is ever seen. Windows' PatchGuard randomizes its own
  * check timing for the same reason.
  *
- * Returns a delay uniformly in [mean/2, 3*mean/2).
+ * Returns a delay in [mean/2, mean/2 + mean), i.e. mean/2 .. 3*mean/2 - 1.
  */
 static unsigned long next_scan_delay(void)
 {
@@ -38,7 +43,7 @@ static unsigned long next_scan_delay(void)
 	unsigned int half = mean / 2;
 	unsigned int span = mean ? mean : 1;
 
-	return secs_to_jiffies(half + get_random_u32_below(span));
+	return msecs_to_jiffies((half + get_random_u32_below(span)) * 1000);
 }
 
 static struct idr *prog_idr_ptr;
@@ -82,6 +87,8 @@ static struct shim_rec shims[] = {
 	{ .name = "bpf_lsm_file_mprotect" },
 	{ .name = "bpf_lsm_mmap_file" },
 	{ .name = "bpf_lsm_bpf" },
+	{ .name = "bpf_lsm_bpf_map" },
+	{ .name = "bpf_lsm_bpf_prog" },
 	{ .name = "bpf_lsm_task_kill" },
 };
 
@@ -162,7 +169,15 @@ static unsigned int check_shims(void)
 	return bad;
 }
 
-#define MAX_RECS 128
+/*
+ * The guard must not have a small, fixed table that root can fill to push the
+ * anti-cheat's own programs out of the scan. The arrays grow to the number of
+ * programs/regions actually present, with a hard cap so a flood cannot make the
+ * module allocate without bound. On overflow the baseline is left untouched and
+ * the scan is skipped rather than reporting a false "gone".
+ */
+#define MAX_RECS_HARD 4096
+#define REC_SLACK 64
 
 struct prog_rec {
 	u32 id;
@@ -174,26 +189,99 @@ struct prog_rec {
 	u8 tag[BPF_TAG_SIZE];	/* the kernel's own id for the bytecode, as bpftool prints it */
 	u8 hash[SHA256_DIGEST_SIZE];
 	bool hashed;
-	bool gone_reported;
 };
 
 /*
- * Filled during the RCU walk. Static so the callback never allocates: it runs
- * under rcu_read_lock() and must not sleep.
+ * Grown to fit the walk. The callback still never allocates: the count is
+ * taken first, the buffer is sized outside RCU, and the fill pass runs under
+ * RCU.
  */
-static struct prog_rec recs[MAX_RECS];
+static struct prog_rec *recs;
 static unsigned int rec_count;
+static unsigned int rec_cap;
 
 /* Baseline captured at init, compared against on every later scan. */
-static struct prog_rec baseline[MAX_RECS];
+static struct prog_rec *baseline;
 static unsigned int baseline_count;
+static unsigned int baseline_cap;
 
 struct scan_state {
 	unsigned int total;
 	unsigned int jited;
 	unsigned int recorded;
+	unsigned int capacity;
+	bool overflow;
 	bool baselining;	/* first walk: there is nothing to check against yet */
 };
+
+static void *grow_buf(void *old, unsigned int *cap, unsigned int need,
+		      size_t size, unsigned int hard)
+{
+	unsigned int newcap;
+	void *p;
+
+	if (need <= *cap)
+		return old;
+	if (need > hard)
+		return NULL;
+
+	newcap = *cap ? *cap : 64;
+	while (newcap < need)
+		newcap *= 2;
+	if (newcap > hard)
+		newcap = hard;
+
+	p = kvmalloc_array(newcap, size, GFP_KERNEL);
+	if (!p)
+		return NULL;
+
+	if (old) {
+		memcpy(p, old, (size_t)*cap * size);
+		kvfree(old);
+	}
+
+	*cap = newcap;
+	return p;
+}
+
+static int reserve_recs(unsigned int need)
+{
+	struct prog_rec *p;
+
+	if (need <= rec_cap)
+		return 0;
+	if (need > MAX_RECS_HARD) {
+		pr_err_once("anticheat: more than %u BPF programs; scan skipped\n",
+			    MAX_RECS_HARD);
+		return -EOVERFLOW;
+	}
+
+	p = grow_buf(recs, &rec_cap, need, sizeof(*recs), MAX_RECS_HARD);
+	if (!p)
+		return -ENOMEM;
+	recs = p;
+	return 0;
+}
+
+static int reserve_baseline(unsigned int need)
+{
+	struct prog_rec *p;
+
+	if (need <= baseline_cap)
+		return 0;
+	if (need > MAX_RECS_HARD) {
+		pr_err_once("anticheat: baseline for %u BPF programs; new ones are not folded in\n",
+			    MAX_RECS_HARD);
+		return -EOVERFLOW;
+	}
+
+	p = grow_buf(baseline, &baseline_cap, need, sizeof(*baseline),
+		     MAX_RECS_HARD);
+	if (!p)
+		return -ENOMEM;
+	baseline = p;
+	return 0;
+}
 
 /*
  * bpf_func and jited_len are read out of a struct that an attacker with kernel
@@ -243,8 +331,10 @@ static int collect_prog(int id, void *p, void *data)
 		return 0;
 	st->jited++;
 
-	if (st->recorded >= MAX_RECS)
+	if (st->recorded >= st->capacity) {
+		st->overflow = true;
 		return 0;
+	}
 
 	r = &recs[st->recorded++];
 	r->id = prog->aux ? prog->aux->id : 0;
@@ -266,24 +356,73 @@ static int collect_prog(int id, void *p, void *data)
 	return 0;
 }
 
+struct count_state {
+	unsigned int n;
+};
+
+static int count_prog_cb(int id, void *p, void *data)
+{
+	struct count_state *c = data;
+
+	c->n++;
+	return 0;
+}
+
+static int count_progs(unsigned int *out)
+{
+	struct count_state c = {};
+
+	rcu_read_lock();
+	idr_for_each(prog_idr_ptr, count_prog_cb, &c);
+	rcu_read_unlock();
+	*out = c.n;
+	return 0;
+}
+
 static int walk_progs(struct scan_state *st)
 {
+	unsigned int attempt;
+
 	if (!prog_idr_ptr)
 		return -EINVAL;
 
-	memset(recs, 0, sizeof(recs));
+	for (attempt = 0; attempt < 3; attempt++) {
+		unsigned int count, need;
+		int ret;
 
-	/*
-	 * idr_for_each() may run concurrently with idr_alloc()/idr_remove() as
-	 * long as the caller holds the RCU read lock, and bpf_prog teardown goes
-	 * through call_rcu, so a program seen during the walk stays valid for it.
-	 */
-	rcu_read_lock();
-	idr_for_each(prog_idr_ptr, collect_prog, st);
-	rcu_read_unlock();
+		ret = count_progs(&count);
+		if (ret)
+			return ret;
 
-	rec_count = st->recorded;
-	return 0;
+		need = count + REC_SLACK;
+		ret = reserve_recs(need);
+		if (ret)
+			return ret;
+
+		memset(recs, 0, (size_t)rec_cap * sizeof(*recs));
+		st->total = 0;
+		st->jited = 0;
+		st->recorded = 0;
+		st->capacity = rec_cap;
+		st->overflow = false;
+
+		/*
+		 * idr_for_each() may run concurrently with idr_alloc()/idr_remove() as
+		 * long as the caller holds the RCU read lock, and bpf_prog teardown goes
+		 * through call_rcu, so a program seen during the walk stays valid for it.
+		 */
+		rcu_read_lock();
+		idr_for_each(prog_idr_ptr, collect_prog, st);
+		rcu_read_unlock();
+
+		if (!st->overflow) {
+			rec_count = st->recorded;
+			return 0;
+		}
+	}
+
+	pr_err("anticheat: BPF program set kept growing during the walk; scan skipped\n");
+	return -EAGAIN;
 }
 
 /*
@@ -354,8 +493,8 @@ static void report_page_sharing(void)
  * The list also carries exact bounds, so nothing here has to work out how long
  * a trampoline is. start and end are the kernel's own bookkeeping.
  */
-#define MAX_KSYMS 256
-#define KSYM_SHORT 48
+#define MAX_KSYMS_HARD 4096
+#define KSYM_SLACK 64
 
 /*
  * A region is skipped rather than hashed if it claims to be bigger than this.
@@ -366,7 +505,7 @@ static void report_page_sharing(void)
 struct ksym_rec {
 	unsigned long start;
 	unsigned long end;
-	char name[KSYM_SHORT];
+	char name[KSYM_NAME_LEN];
 	bool prog;
 	bool hashed;
 	u8 hash[SHA256_DIGEST_SIZE];
@@ -374,11 +513,72 @@ struct ksym_rec {
 
 static struct list_head *bpf_kallsyms_ptr;
 
-static struct ksym_rec ksyms[MAX_KSYMS];
+static struct ksym_rec *ksyms;
 static unsigned int ksym_count;
+static unsigned int ksym_cap;
 
-static struct ksym_rec ksym_baseline[MAX_KSYMS];
+static struct ksym_rec *ksym_baseline;
 static unsigned int ksym_baseline_count;
+static unsigned int ksym_baseline_cap;
+
+static int reserve_ksyms(unsigned int need)
+{
+	struct ksym_rec *p;
+
+	if (need <= ksym_cap)
+		return 0;
+	if (need > MAX_KSYMS_HARD) {
+		pr_err_once("anticheat: more than %u BPF code regions; scan skipped\n",
+			    MAX_KSYMS_HARD);
+		return -EOVERFLOW;
+	}
+
+	p = grow_buf(ksyms, &ksym_cap, need, sizeof(*ksyms), MAX_KSYMS_HARD);
+	if (!p)
+		return -ENOMEM;
+	ksyms = p;
+	return 0;
+}
+
+static int reserve_ksym_baseline(unsigned int need)
+{
+	struct ksym_rec *p;
+
+	if (need <= ksym_baseline_cap)
+		return 0;
+	if (need > MAX_KSYMS_HARD) {
+		pr_err_once("anticheat: baseline for %u BPF code regions; new ones are not folded in\n",
+			    MAX_KSYMS_HARD);
+		return -EOVERFLOW;
+	}
+
+	p = grow_buf(ksym_baseline, &ksym_baseline_cap, need, sizeof(*ksym_baseline),
+		     MAX_KSYMS_HARD);
+	if (!p)
+		return -ENOMEM;
+	ksym_baseline = p;
+	return 0;
+}
+
+/*
+ * start alone does not identify a region. bpf_prog_pack hands freed slots back
+ * to its allocator, so a trampoline that goes away and a different one that
+ * takes its place share an address -- matching on that alone compares the new
+ * region against the old one's hash and reports a change in a region that no
+ * longer exists, while the disappearance and the arrival both go unmentioned.
+ * The name (bpf_trampoline_<key>) is what tells them apart.
+ */
+static struct ksym_rec *find_ksym(struct ksym_rec *arr, unsigned int n,
+				  const struct ksym_rec *want)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++)
+		if (arr[i].start == want->start &&
+		    !strcmp(arr[i].name, want->name))
+			return &arr[i];
+	return NULL;
+}
 
 /* Same rule as the program walk: a range is only read when the baseline says it
  * is the range it was. See range_is_baselined(). */
@@ -387,7 +587,8 @@ static bool ksym_range_is_baselined(const struct ksym_rec *r)
 	unsigned int i;
 
 	for (i = 0; i < ksym_baseline_count; i++)
-		if (ksym_baseline[i].start == r->start)
+		if (ksym_baseline[i].start == r->start &&
+		    !strcmp(ksym_baseline[i].name, r->name))
 			return ksym_baseline[i].end == r->end;
 	return false;
 }
@@ -401,70 +602,97 @@ static bool ksym_range_is_baselined(const struct ksym_rec *r)
  * subprogram, while the prog_idr walk hashes only bpf_func..+jited_len. None of
  * the anti-cheat's programs have subprograms, so nothing is uncovered today.
  */
-static int walk_ksyms(bool baselining)
+static unsigned int count_ksyms(void)
 {
 	struct bpf_ksym *ksym;
 	unsigned int n = 0;
 
+	rcu_read_lock();
+	list_for_each_entry_rcu(ksym, bpf_kallsyms_ptr, lnode)
+		n++;
+	rcu_read_unlock();
+	return n;
+}
+
+static int walk_ksyms(bool baselining)
+{
+	struct bpf_ksym *ksym;
+	unsigned int attempt;
+
 	if (!bpf_kallsyms_ptr)
 		return -EINVAL;
 
-	memset(ksyms, 0, sizeof(ksyms));
+	for (attempt = 0; attempt < 3; attempt++) {
+		unsigned int n = 0;
+		bool overflow = false;
+		int ret;
 
-	rcu_read_lock();
-	list_for_each_entry_rcu(ksym, bpf_kallsyms_ptr, lnode) {
-		struct ksym_rec *r;
-		unsigned long len;
+		ret = reserve_ksyms(count_ksyms() + KSYM_SLACK);
+		if (ret)
+			return ret;
 
-		if (n >= MAX_KSYMS)
-			break;
+		memset(ksyms, 0, (size_t)ksym_cap * sizeof(*ksyms));
 
-		r = &ksyms[n++];
-		r->start = ksym->start;
-		r->end = ksym->end;
-		r->prog = ksym->prog;
-		strscpy(r->name, ksym->name, sizeof(r->name));
+		rcu_read_lock();
+		list_for_each_entry_rcu(ksym, bpf_kallsyms_ptr, lnode) {
+			struct ksym_rec *r;
+			unsigned long len;
 
-		if (r->prog)
-			continue;
+			if (n >= ksym_cap) {
+				overflow = true;
+				break;
+			}
 
-		len = r->end - r->start;
-		if (r->end <= r->start || len > MAX_KSYM_LEN)
-			continue;
+			r = &ksyms[n++];
+			r->start = ksym->start;
+			r->end = ksym->end;
+			r->prog = ksym->prog;
+			strscpy(r->name, ksym->name, sizeof(r->name));
 
-		if (baselining || ksym_range_is_baselined(r)) {
-			sha256((const u8 *)r->start, len, r->hash);
-			r->hashed = true;
+			if (r->prog)
+				continue;
+
+			len = r->end - r->start;
+			if (r->end <= r->start || len > MAX_KSYM_LEN)
+				continue;
+
+			if (baselining || ksym_range_is_baselined(r)) {
+				sha256((const u8 *)r->start, len, r->hash);
+				r->hashed = true;
+			}
+		}
+		rcu_read_unlock();
+
+		if (!overflow) {
+			ksym_count = n;
+			return 0;
 		}
 	}
-	rcu_read_unlock();
 
-	ksym_count = n;
-	return 0;
+	pr_err("anticheat: BPF code region set kept growing during the walk; scan skipped\n");
+	return -EAGAIN;
 }
 
 static unsigned int compare_ksyms(void)
 {
-	unsigned int i, j, bad = 0;
+	unsigned int i, bad = 0, kept = 0;
 
 	for (i = 0; i < ksym_baseline_count; i++) {
 		struct ksym_rec *b = &ksym_baseline[i];
-		struct ksym_rec *cur = NULL;
+		struct ksym_rec *cur;
 
+		/* Programs are the prog_idr walk's job. They are recorded so the
+		 * two views can be reconciled, never compared here, so carrying
+		 * them in the baseline only consumes slots. */
 		if (b->prog)
 			continue;
 
-		for (j = 0; j < ksym_count; j++)
-			if (ksyms[j].start == b->start) {
-				cur = &ksyms[j];
-				break;
-			}
-
+		cur = find_ksym(ksyms, ksym_count, b);
 		if (!cur) {
 			bad++;
 			pr_warn("anticheat: %s (%px) is gone\n", b->name,
 				(void *)b->start);
-			continue;
+			continue; /* dropped: reported once, and it cannot return */
 		}
 
 		if (cur->end != b->end) {
@@ -472,11 +700,11 @@ static unsigned int compare_ksyms(void)
 			pr_warn("anticheat: %s length %lu -> %lu\n", b->name,
 				b->end - b->start, cur->end - cur->start);
 		} else if (!b->hashed) {
-			/* Folded in by the new-program pass below, which runs outside
-			 * the RCU section and so cannot hash anything itself. The first
-			 * scan that finds the range still where it was establishes the
-			 * baseline hash; comparing before that would flag every newly
-			 * seen program as changed forever. */
+			/* Folded in by the pass below, which runs outside the RCU
+			 * section and so cannot hash anything itself. The first scan
+			 * that finds the range still where it was establishes the
+			 * baseline hash; comparing before that would report every
+			 * newly seen region as changed forever. */
 			if (cur->hashed) {
 				memcpy(b->hash, cur->hash, SHA256_DIGEST_SIZE);
 				b->hashed = true;
@@ -486,6 +714,39 @@ static unsigned int compare_ksyms(void)
 			bad++;
 			pr_warn("anticheat: %s CODE CHANGED\n", b->name);
 		}
+
+		ksym_baseline[kept++] = *b;
+	}
+	ksym_baseline_count = kept;
+
+	/*
+	 * Regions that were not there when the baseline was taken -- a trampoline
+	 * generated by an attach after this module loaded, say. Without this they
+	 * are walked and hashed on every scan and then thrown away, so their bytes
+	 * are never compared against anything and rewriting one goes unreported.
+	 *
+	 * Reported once and folded in, the same as the program pass, so ordinary
+	 * attach churn does not repeat every few seconds.
+	 */
+	for (i = 0; i < ksym_count; i++) {
+		struct ksym_rec *cur = &ksyms[i];
+		int ret;
+
+		if (cur->prog)
+			continue;
+		if (find_ksym(ksym_baseline, ksym_baseline_count, cur))
+			continue;
+
+		bad++;
+		pr_warn("anticheat: new BPF code region %s (%px-%px)\n",
+			cur->name, (void *)cur->start, (void *)cur->end);
+
+		ret = reserve_ksym_baseline(ksym_baseline_count + 1);
+		if (ret) {
+			pr_err_once("anticheat: could not fold in a new BPF code region\n");
+			continue;
+		}
+		ksym_baseline[ksym_baseline_count++] = *cur;
 	}
 
 	return bad;
@@ -516,7 +777,12 @@ static int baseline_ksyms(void)
 			8, ksyms[i].hash);
 	}
 
-	memcpy(ksym_baseline, ksyms, sizeof(ksym_baseline));
+	ret = reserve_ksym_baseline(ksym_count ? ksym_count : 1);
+	if (ret)
+		return ret;
+
+	if (ksym_count)
+		memcpy(ksym_baseline, ksyms, (size_t)ksym_count * sizeof(*ksyms));
 	ksym_baseline_count = ksym_count;
 
 	pr_info("anticheat: %u BPF code regions, %u non-program (trampolines/dispatchers) baselined\n",
@@ -528,6 +794,7 @@ static void compare_with_baseline(s64 scan_us)
 {
 	unsigned int i, j;
 	unsigned int changed = 0, moved = 0, gone = 0, appeared = 0;
+	unsigned int kept = 0;
 	unsigned int hooks = check_shims();
 	unsigned int tramps;
 
@@ -545,18 +812,20 @@ static void compare_with_baseline(s64 scan_us)
 			}
 
 		if (!cur) {
-			/* Once, not every scan: programs come and go in ordinary
-			 * operation -- systemd loads one per service start -- and a
-			 * fact repeated every few seconds is noise, not a report. */
-			if (!b->gone_reported) {
-				b->gone_reported = true;
-				gone++;
-				pr_warn("anticheat: prog id=%u (%s) is gone\n",
-					b->id, b->name);
-			}
+			/*
+			 * Reported once and then dropped. Keeping a tombstone
+			 * instead made baseline_count a number that only ever
+			 * grew: systemd loads a program per service start, so
+			 * after some tens of restarts the array was full of
+			 * entries for programs that no longer exist and the
+			 * new-program pass below silently stopped running.
+			 * An id that is gone cannot match again.
+			 */
+			gone++;
+			pr_warn("anticheat: prog id=%u (%s) is gone\n",
+				b->id, b->name);
 			continue;
 		}
-		b->gone_reported = false;
 
 		if (cur->func != b->func) {
 			moved++;
@@ -585,7 +854,10 @@ static void compare_with_baseline(s64 scan_us)
 			pr_warn("anticheat: prog id=%u (%s) JIT CODE CHANGED\n",
 				b->id, b->name);
 		}
+
+		baseline[kept++] = *b;
 	}
+	baseline_count = kept;
 
 	/*
 	 * Programs that were not loaded when the baseline was taken. Watching what
@@ -600,9 +872,10 @@ static void compare_with_baseline(s64 scan_us)
 	 * systemd loaded for one service start would repeat forever, and folding it
 	 * in also puts it under the same integrity checks as everything else.
 	 */
-	for (i = 0; i < rec_count && baseline_count < MAX_RECS; i++) {
+	for (i = 0; i < rec_count; i++) {
 		struct prog_rec *cur = &recs[i];
 		bool known = false;
+		int ret;
 
 		for (j = 0; j < baseline_count; j++)
 			if (baseline[j].id == cur->id) {
@@ -616,6 +889,12 @@ static void compare_with_baseline(s64 scan_us)
 		pr_warn("anticheat: new BPF prog id=%u (%s) type=%u tag=%*phN len=%u at %px\n",
 			cur->id, cur->name, cur->type, (int)sizeof(cur->tag),
 			cur->tag, cur->jited_len, (void *)cur->func);
+
+		ret = reserve_baseline(baseline_count + 1);
+		if (ret) {
+			pr_err_once("anticheat: could not fold in a new BPF program\n");
+			continue;
+		}
 		baseline[baseline_count++] = *cur;
 	}
 
@@ -648,6 +927,29 @@ static void scan_work_fn(struct work_struct *work)
 		schedule_delayed_work(&scan_work, next_scan_delay());
 }
 
+static void ebpf_guard_free(void)
+{
+	kvfree(recs);
+	recs = NULL;
+	rec_cap = 0;
+	rec_count = 0;
+
+	kvfree(baseline);
+	baseline = NULL;
+	baseline_cap = 0;
+	baseline_count = 0;
+
+	kvfree(ksyms);
+	ksyms = NULL;
+	ksym_cap = 0;
+	ksym_count = 0;
+
+	kvfree(ksym_baseline);
+	ksym_baseline = NULL;
+	ksym_baseline_cap = 0;
+	ksym_baseline_count = 0;
+}
+
 void ebpf_guard_exit(void)
 {
 	/*
@@ -656,6 +958,7 @@ void ebpf_guard_exit(void)
 	 * (or to panic on the next tick).
 	 */
 	cancel_delayed_work_sync(&scan_work);
+	ebpf_guard_free();
 }
 
 int ebpf_guard_init(void)
@@ -674,7 +977,7 @@ int ebpf_guard_init(void)
 
 	ret = walk_progs(&st);
 	if (ret)
-		return ret;
+		goto err_free;
 
 	for (i = 0; i < rec_count; i++)
 		pr_info("anticheat: prog id=%-5u %-16s len=%-6u func=%px page=%lx hash=%*phN\n",
@@ -687,9 +990,17 @@ int ebpf_guard_init(void)
 
 	report_page_sharing();
 	baseline_shims();
-	baseline_ksyms();
 
-	memcpy(baseline, recs, sizeof(baseline));
+	ret = baseline_ksyms();
+	if (ret && ret != -ENOENT)
+		goto err_free;
+
+	ret = reserve_baseline(rec_count ? rec_count : 1);
+	if (ret)
+		goto err_free;
+
+	if (rec_count)
+		memcpy(baseline, recs, (size_t)rec_count * sizeof(*recs));
 	baseline_count = rec_count;
 
 	if (scan_interval_sec) {
@@ -700,4 +1011,8 @@ int ebpf_guard_init(void)
 	}
 
 	return 0;
+
+err_free:
+	ebpf_guard_free();
+	return ret;
 }

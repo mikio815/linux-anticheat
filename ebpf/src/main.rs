@@ -17,6 +17,7 @@ mod vmlinux;
 // notice a hook being detached, and a hook missing from it is a hook nothing
 // guards -- detaching it takes five bytes and produces no report at all.
 mod lsm_bpf;
+mod lsm_bpf_obj;
 mod lsm_mmap;
 mod lsm_ptrace;
 mod lsm_signal;
