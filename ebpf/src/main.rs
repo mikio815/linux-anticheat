@@ -97,6 +97,19 @@ pub unsafe fn task_is_protected(task: *const task_struct) -> bool {
         return true;
     }
 
+    // A child of a watched process is protected from fork, before exec
+    // registration. Without this, root can attach to the game between fork
+    // and exec and keep the tracer relationship after exec.
+    // Safety: real_parent is a valid task_struct or null; the verifier
+    // rewrites the field reads into probe reads.
+    let parent = (*task).real_parent;
+    if !parent.is_null() {
+        let parent_tgid = (*parent).tgid as u32;
+        if WATCH_TGIDS.get(&parent_tgid).is_some() {
+            return true;
+        }
+    }
+
     let leader = if (*task).group_leader.is_null() {
         task
     } else {
