@@ -2,6 +2,10 @@
 #ifndef _ANTICHEAT_H
 #define _ANTICHEAT_H
 
+#include <linux/types.h>
+
+#include "hypercall.h"
+
 /*
  * Resolved once at init from a throwaway kprobe (see main.c), because
  * kallsyms_lookup_name() lost its module export in 5.7. Everything that needs
@@ -11,5 +15,19 @@ extern unsigned long (*kallsyms_lookup_name_fn)(const char *name);
 
 int ebpf_guard_init(void);
 void ebpf_guard_exit(void);
+
+int ac_hv_init(void);
+bool ac_hv_present(void);
+int ac_hv_seal(const struct ac_seal_desc *descs, unsigned int count);
+
+int ac_link_hold_init(void);
+void ac_link_hold_exit(void);
+bool ac_link_hold_ready(void);
+void ac_link_check(void);
+
+int ac_map_integrity_init(void);
+void ac_map_integrity_check(void);
+
+int ac_seal_init(void);
 
 #endif /* _ANTICHEAT_H */

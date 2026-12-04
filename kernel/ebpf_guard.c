@@ -923,6 +923,9 @@ static void scan_work_fn(struct work_struct *work)
 		compare_with_baseline(us);
 	}
 
+	ac_link_check();
+	ac_map_integrity_check();
+
 	if (scan_interval_sec)
 		schedule_delayed_work(&scan_work, next_scan_delay());
 }

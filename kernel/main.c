@@ -48,9 +48,13 @@ static struct {
 	unsigned long addr;
 } wanted[] = {
 	{ "prog_idr",			 "eBPF integrity: walk BPF progs without bpf()" },
+	{ "link_idr",			 "eBPF lifetime: hold bpf_link references" },
+	{ "map_idr",			 "eBPF integrity: map geometry baseline" },
+	{ "_stext",			 "HV seal: kernel text start" },
+	{ "_etext",			 "HV seal: kernel text end" },
+	{ "__start_rodata",		 "HV seal: kernel rodata start" },
+	{ "__end_rodata",		 "HV seal: kernel rodata end" },
 	{ "tsc_khz",			 "time source cross-check" },
-	{ "set_direct_map_invalid_noflush", "physmap exclusion" },
-	{ "set_direct_map_default_noflush", "physmap exclusion (restore)" },
 };
 
 static int resolve_kallsyms(void)
@@ -116,12 +120,18 @@ static int __init anticheat_init(void)
 	if (ret)
 		return ret;
 
+	ac_link_hold_init();
+	ac_map_integrity_init();
+	ac_hv_init();
+	ac_seal_init();
+
 	pr_info("anticheat: loaded\n");
 	return 0;
 }
 
 static void __exit anticheat_exit(void)
 {
+	ac_link_hold_exit();
 	ebpf_guard_exit();
 	pr_info("anticheat: unloaded\n");
 }
