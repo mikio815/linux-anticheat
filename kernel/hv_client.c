@@ -116,9 +116,11 @@ int ac_hv_attest(void)
 		return (int)ret;
 	}
 
-	pr_info("anticheat: HV attest: sealed_pages=%llu ept_violations=%llu dma_sealed_pages=%llu regions=%u\n",
+	pr_info("anticheat: HV attest: sealed_pages=%llu ept_violations=%llu dma_sealed_pages=%llu regions=%u flags=%x\n",
 		v->sealed_pages, v->ept_violations, v->dma_sealed_pages,
-		v->region_count);
+		v->region_count, v->flags);
+	pr_info("anticheat: boot_id=%16phN timestamp_ns=%llu nonce=%16phN\n",
+		v->boot_id, v->timestamp_ns, v->nonce);
 	for (i = 0; i < v->region_count && i < 8; i++) {
 		pr_info("anticheat: seal[%u] gpa=0x%llx npages=%u kind=%u hash_valid=%u hash=%8phN\n",
 			i, v->regions[i].gpa, v->regions[i].npages,

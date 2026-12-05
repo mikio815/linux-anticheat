@@ -26,6 +26,9 @@
 
 #define AC_SEAL_FLAG_RX (1u << 0)
 
+#define AC_STATE_FLAG_SEALED (1u << 0)
+#define AC_STATE_FLAG_VTD    (1u << 1)
+
 #define AC_REGION_KERNEL_TEXT   1
 #define AC_REGION_KERNEL_RODATA 2
 #define AC_REGION_MODULE_TEXT   3

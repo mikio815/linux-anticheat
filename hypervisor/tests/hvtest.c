@@ -229,6 +229,19 @@ print_state (EFI_SYSTEM_TABLE *st, const char *tag)
 	out (st, L" regions=");
 	put_hex (st, state.region_count);
 	out (st, L"\r\n");
+	out (st, L"    boot_id=");
+	put_hex (st, *(UINT64 *)state.boot_id);
+	out (st, L" ");
+	put_hex (st, *(UINT64 *)(state.boot_id + 8));
+	out (st, L" nonce=");
+	put_hex (st, *(UINT64 *)state.nonce);
+	out (st, L" ");
+	put_hex (st, *(UINT64 *)(state.nonce + 8));
+	out (st, L"\r\n    timestamp_ns=");
+	put_hex (st, state.timestamp_ns);
+	out (st, L" flags=");
+	put_hex (st, state.flags);
+	out (st, L"\r\n");
 	if (state.region_count) {
 		out (st, L"    region0: gpa=");
 		put_hex (st, state.regions[0].gpa);
@@ -391,6 +404,8 @@ efi_main (EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 	out (st, L"hvtest: ATTEST before write\r\n");
 	state.version = 0;
 	state.size = 0;
+	for (i = 0; i < 32; i++)
+		state.nonce[i] = (UINT8)(0xa0 + i);
 	ret = vmcall (AC_HC_ATTEST, (UINT64)(UINTN)&state, sizeof (state));
 	out (st, L"  ret=");
 	put_hex (st, ret);
@@ -457,6 +472,8 @@ efi_main (EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 	out (st, L"hvtest: ATTEST after write\r\n");
 	state.version = 0;
 	state.size = 0;
+	for (i = 0; i < 32; i++)
+		state.nonce[i] = (UINT8)(0xa0 + i);
 	ret = vmcall (AC_HC_ATTEST, (UINT64)(UINTN)&state, sizeof (state));
 	out (st, L"  ret=");
 	put_hex (st, ret);

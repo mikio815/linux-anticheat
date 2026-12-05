@@ -1,0 +1,102 @@
+From b3234d50f0f51cf35e472c8c458abad8aa6f1a78 Mon Sep 17 00:00:00 2001
+From: anticheat <anticheat@localhost>
+Date: Thu, 3 Dec 2026 16:20:38 +0000
+Subject: [PATCH 8/8] anticheat: populate attestation boot id and nonce
+
+---
+ core/x86/anticheat.c | 37 ++++++++++++++++++++++++++++++++++++-
+ core/x86/anticheat.h |  3 +++
+ 2 files changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/core/x86/anticheat.c b/core/x86/anticheat.c
+index 5c7f256..b2f620a 100644
+--- a/core/x86/anticheat.c
++++ b/core/x86/anticheat.c
+@@ -9,8 +9,10 @@
+ #include <arch/vmmcall.h>
+ #include <core/mm.h>
+ #include <core/printf.h>
++#include <core/random.h>
+ #include <core/spinlock.h>
+ #include <core/string.h>
++#include <core/time.h>
+ #include <passthrough/iodom.h>
+ 
+ #include "../phys.h"
+@@ -59,6 +61,29 @@ static u64 sealed_pages;
+ static u64 ept_violations;
+ static u64 dma_sealed_pages;
+ static u64 ept_violation_logs;
++static u8 ac_boot_id[AC_BOOT_ID_SIZE];
++static bool ac_boot_id_ready;
++static spinlock_t ac_boot_id_lock = SPINLOCK_INITIALIZER;
++
++static void
++ac_boot_id_init (void)
++{
++	unsigned int i, r;
++
++	if (ac_boot_id_ready)
++		return;
++	spinlock_lock (&ac_boot_id_lock);
++	if (!ac_boot_id_ready) {
++		for (i = 0; i < AC_BOOT_ID_SIZE / 4; i++) {
++			if (!random_num_hw (10, &r))
++				r = random_num_sw ();
++			memcpy (&ac_boot_id[i * 4], &r, 4);
++		}
++		__sync_synchronize ();
++		ac_boot_id_ready = true;
++	}
++	spinlock_unlock (&ac_boot_id_lock);
++}
+ 
+ static bool
+ seal_find (u64 gpa)
+@@ -302,6 +327,8 @@ ac_attest (ulong gpa, ulong size)
+ 	struct ac_state_vector *v;
+ 	void *p;
+ 	unsigned int i;
++	u8 nonce[AC_NONCE_SIZE];
++	u8 boot_id[AC_BOOT_ID_SIZE];
+ 
+ 	if (size < sizeof (*v))
+ 		return -AC_EINVAL;
+@@ -312,11 +339,19 @@ ac_attest (ulong gpa, ulong size)
+ 	if (!p)
+ 		return -AC_EFAULT;
+ 
+-	memset (p, 0, sizeof (*v));
+ 	v = p;
++	memcpy (nonce, v->nonce, sizeof (nonce));
++	ac_boot_id_init ();
++	memcpy (boot_id, ac_boot_id, sizeof (boot_id));
++	memset (p, 0, sizeof (*v));
+ 	v->version = AC_HC_VERSION;
+ 	v->size = sizeof (*v);
++	memcpy (v->boot_id, boot_id, sizeof (boot_id));
++	memcpy (v->nonce, nonce, sizeof (nonce));
++	v->timestamp_ns = get_time () * 1000;
+ 	v->build_id = AC_BUILD_ID;
++	v->flags = (sealed_count ? AC_STATE_FLAG_SEALED : 0) |
++		   (dma_sealed_pages ? AC_STATE_FLAG_VTD : 0);
+ 	v->sealed_pages = sealed_pages;
+ 	v->ept_violations = ept_violations;
+ 	v->dma_sealed_pages = dma_sealed_pages;
+diff --git a/core/x86/anticheat.h b/core/x86/anticheat.h
+index 8272b8a..d04fb13 100644
+--- a/core/x86/anticheat.h
++++ b/core/x86/anticheat.h
+@@ -22,6 +22,9 @@
+ 
+ #define AC_SEAL_FLAG_RX (1U << 0)
+ 
++#define AC_STATE_FLAG_SEALED (1U << 0)
++#define AC_STATE_FLAG_VTD    (1U << 1)
++
+ #define AC_REGION_KERNEL_TEXT   1
+ #define AC_REGION_KERNEL_RODATA 2
+ #define AC_REGION_MODULE_TEXT   3
+-- 
+2.55.0
+
