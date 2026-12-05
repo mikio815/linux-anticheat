@@ -13,10 +13,19 @@
  */
 extern unsigned long (*kallsyms_lookup_name_fn)(const char *name);
 
+struct ac_va_seal_range {
+	unsigned long start;
+	unsigned long end;
+	u16 kind;
+};
+
 int ebpf_guard_init(void);
 void ebpf_guard_exit(void);
 unsigned int ac_lsm_shim_count(void);
 const char *ac_lsm_shim_name(unsigned int i);
+unsigned int ac_guard_va_ranges(struct ac_va_seal_range *out,
+				unsigned int max);
+bool ac_is_our_prog_name(const char *name);
 
 int ac_hv_init(void);
 bool ac_hv_present(void);

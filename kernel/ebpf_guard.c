@@ -804,6 +804,44 @@ static int baseline_ksyms(void)
 	return 0;
 }
 
+/*
+ * Return the JIT and trampoline/dispatcher pages that belong to the
+ * anti-cheat, for the Tier 1 seal. Refuse to return anything if a program
+ * that is not ours is JITed: bpf_prog_pack shares pages between programs, so
+ * sealing the page would also freeze a foreign program's code (and its
+ * allocator free space).
+ */
+unsigned int
+ac_guard_va_ranges(struct ac_va_seal_range *out, unsigned int max)
+{
+	unsigned int i, n = 0;
+
+	for (i = 0; i < baseline_count; i++)
+		if (!ac_is_our_prog_name(baseline[i].name))
+			return 0;
+
+	for (i = 0; i < baseline_count && n < max; i++) {
+		if (!baseline[i].func || !baseline[i].jited_len)
+			continue;
+		out[n].start = baseline[i].func;
+		out[n].end = baseline[i].func + baseline[i].jited_len;
+		out[n].kind = AC_REGION_BPF_JIT;
+		n++;
+	}
+
+	for (i = 0; i < ksym_baseline_count && n < max; i++) {
+		if (ksym_baseline[i].prog)
+			continue;
+		if (ksym_baseline[i].end <= ksym_baseline[i].start)
+			continue;
+		out[n].start = ksym_baseline[i].start;
+		out[n].end = ksym_baseline[i].end;
+		out[n].kind = AC_REGION_BPF_TRAMP;
+		n++;
+	}
+	return n;
+}
+
 static void compare_with_baseline(s64 scan_us)
 {
 	unsigned int i, j;

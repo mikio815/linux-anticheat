@@ -57,6 +57,11 @@ static bool is_our_name(const char *name)
 	return false;
 }
 
+bool ac_is_our_prog_name(const char *name)
+{
+	return is_our_name(name);
+}
+
 static int link_cb(int id, void *p, void *data)
 {
 	struct bpf_link *link = p;

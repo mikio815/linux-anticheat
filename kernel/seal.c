@@ -146,6 +146,22 @@ static void collect_lsm_hook_pages(void)
 	}
 }
 
+/* Tier 1b: the JIT/trampoline pages. The guard returns nothing if a BPF
+ * program that is not ours shares the pack. */
+static void collect_bpf_code_pages(void)
+{
+	struct ac_va_seal_range ranges[64];
+	unsigned int i, n = ac_guard_va_ranges(ranges,
+					      ARRAY_SIZE(ranges));
+
+	if (!n) {
+		pr_warn("anticheat: JIT/trampoline seal skipped (foreign BPF or empty baseline)\n");
+		return;
+	}
+	for (i = 0; i < n; i++)
+		ac_add_range(ranges[i].start, ranges[i].end, ranges[i].kind);
+}
+
 int ac_seal_init(void)
 {
 	unsigned int i, pages = 0;
@@ -157,10 +173,12 @@ int ac_seal_init(void)
 	collect_module_text();
 
 	/* Tier 1: BPF LSM fentry pages. Only after every link is held. */
-	if (ac_link_hold_ready())
+	if (ac_link_hold_ready()) {
 		collect_lsm_hook_pages();
-	else
+		collect_bpf_code_pages();
+	} else {
 		pr_info("anticheat: eBPF hooks not all held; Tier 1 seal skipped\n");
+	}
 
 	/* Optional broad .text/rodata seal for lab testing. */
 	if (seal_lab) {
