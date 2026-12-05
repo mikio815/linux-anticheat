@@ -82,6 +82,7 @@ struct ac_state_vector {
 	__u64 sealed_pages;
 	__u64 ept_violations;
 	__u64 dma_faults;
+	__u64 dma_sealed_pages;
 	__u32 region_count;
 	__u32 sig_alg;
 	struct ac_seal_rec regions[AC_MAX_SEAL_REGIONS];

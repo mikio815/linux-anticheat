@@ -52,6 +52,7 @@ struct ac_state_vector {
 	UINT64 sealed_pages;
 	UINT64 ept_violations;
 	UINT64 dma_faults;
+	UINT64 dma_sealed_pages;
 	UINT32 region_count;
 	UINT32 sig_alg;
 	struct ac_seal_rec regions[AC_MAX_SEAL_REGIONS];
@@ -222,6 +223,8 @@ print_state (EFI_SYSTEM_TABLE *st, const char *tag)
 	put_hex (st, state.sealed_pages);
 	out (st, L" ept_violations=");
 	put_hex (st, state.ept_violations);
+	out (st, L" dma_sealed_pages=");
+	put_hex (st, state.dma_sealed_pages);
 	out (st, L" regions=");
 	put_hex (st, state.region_count);
 	out (st, L"\r\n");

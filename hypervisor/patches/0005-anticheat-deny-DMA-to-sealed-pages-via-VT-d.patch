@@ -1,0 +1,143 @@
+From 689b0409fc0bb649e4461c0a03d37b10ecc2b2c3 Mon Sep 17 00:00:00 2001
+From: anticheat <anticheat@localhost>
+Date: Thu, 3 Dec 2026 04:19:18 +0000
+Subject: [PATCH 5/5] anticheat: deny DMA to sealed pages via VT-d
+
+---
+ core/x86/anticheat.c        | 13 ++++++++++++-
+ core/x86/anticheat.h        |  1 +
+ drivers/x86/iommu.c         | 35 +++++++++++++++++++++++++++++++++++
+ include/passthrough/iodom.h |  2 ++
+ 4 files changed, 50 insertions(+), 1 deletion(-)
+
+diff --git a/core/x86/anticheat.c b/core/x86/anticheat.c
+index d14c131..137776f 100644
+--- a/core/x86/anticheat.c
++++ b/core/x86/anticheat.c
+@@ -11,6 +11,7 @@
+ #include <core/printf.h>
+ #include <core/spinlock.h>
+ #include <core/string.h>
++#include <passthrough/iodom.h>
+ 
+ #include "../phys.h"
+ #include "anticheat.h"
+@@ -49,6 +50,7 @@ static unsigned int sealed_count;
+ static spinlock_t seal_lock = SPINLOCK_INITIALIZER;
+ static u64 sealed_pages;
+ static u64 ept_violations;
++static u64 dma_sealed_pages;
+ static u64 ept_violation_logs;
+ 
+ static bool
+@@ -220,8 +222,16 @@ ac_seal_pages (ulong gpa, ulong size)
+ 	}
+ 
+ 	ret = ac_add_seals (req->descs, req->count);
+-	if (!ret)
++	if (!ret) {
++		/* Stop DMA first so a device cannot write between the EPT and
++		 * IOMMU updates. */
++		for (i = 0; i < req->count; i++) {
++			if (iommu_seal_pages (req->descs[i].gpa,
++					      req->descs[i].npages) > 0)
++				dma_sealed_pages += req->descs[i].npages;
++		}
+ 		anticheat_apply_pending_seals ();
++	}
+ 
+ out:
+ 	unmapmem (p, sizeof (*req));
+@@ -251,6 +261,7 @@ ac_attest (ulong gpa, ulong size)
+ 	v->build_id = AC_BUILD_ID;
+ 	v->sealed_pages = sealed_pages;
+ 	v->ept_violations = ept_violations;
++	v->dma_sealed_pages = dma_sealed_pages;
+ 	v->region_count = sealed_count;
+ 	v->sig_alg = AC_SIG_NONE;
+ 
+diff --git a/core/x86/anticheat.h b/core/x86/anticheat.h
+index 3dd52c6..8dc27b6 100644
+--- a/core/x86/anticheat.h
++++ b/core/x86/anticheat.h
+@@ -75,6 +75,7 @@ struct ac_state_vector {
+ 	u64 sealed_pages;
+ 	u64 ept_violations;
+ 	u64 dma_faults;
++	u64 dma_sealed_pages;
+ 	u32 region_count;
+ 	u32 sig_alg;
+ 	struct ac_seal_rec regions[AC_MAX_SEAL_REGIONS];
+diff --git a/drivers/x86/iommu.c b/drivers/x86/iommu.c
+index a3d1487..9d40131 100644
+--- a/drivers/x86/iommu.c
++++ b/drivers/x86/iommu.c
+@@ -66,6 +66,7 @@ struct remap_inf {
+ 
+ static struct remap_inf rem[256];
+ static int num_remap=0;
++static int iommu_active_domains;
+ 
+ static inline unsigned int cpuid_ebx(unsigned int op)
+ {
+@@ -654,6 +655,39 @@ static int remap_preconf()
+ 	return cnt;
+ }
+ 
++/* Drop DMA permission for a guest physical range in every active domain.
++ * Called from the anti-cheat SEAL_PAGES hypercall after the request has been
++ * validated. The IOTLB flush covers translations cached before the PTE update;
++ * in-flight DMA is only drained where the IOMMU supports it. */
++int
++iommu_seal_pages (u64 gpa, u64 npages)
++{
++	struct acpi_drhd_u *drhd;
++	u64 i;
++	int dom;
++
++	if (!iommu_detected || !iommu_active_domains)
++		return 0;
++
++	gpa &= ~(u64)(PAGESIZE - 1);
++	for (dom = 0; dom < iommu_active_domains; dom++) {
++		if (!dom_io[dom])
++			continue;
++		for (i = 0; i < npages; i++)
++			dmar_map_page (dom_io[dom], (gpa >> 12) + i,
++				       PERM_DMA_NO);
++	}
++
++	asm_wbinvd ();
++	LIST_FOREACH (drhd_list, drhd) {
++		if (drhd->iommu)
++			flush_iotlb_global (drhd->iommu);
++	}
++	printf ("(IOMMU) sealed %llu page(s) at 0x%llx in %d domain(s)\n",
++		npages, gpa, iommu_active_domains);
++	return iommu_active_domains;
++}
++
+ void iommu_setup(void) __initcode__
+ {
+ #ifdef VTD_TRANS
+@@ -677,6 +711,7 @@ void iommu_setup(void) __initcode__
+ #endif // of VTD_DEBUG
+ 	
+ 	ndom=remap_preconf();
++	iommu_active_domains = ndom ? ndom : 1;
+ 	
+ 	printf("(IOMMU) dom 0(PT Devs.) ");
+ 	for (i = 0; i <= 0xfffff; i++) 
+diff --git a/include/passthrough/iodom.h b/include/passthrough/iodom.h
+index 23e8dcd..2229d97 100644
+--- a/include/passthrough/iodom.h
++++ b/include/passthrough/iodom.h
+@@ -43,3 +43,5 @@ struct domain
+ 
+ extern struct domain *dom_io[MAX_IO_DOM];
+ extern int num_dom ;
++
++int iommu_seal_pages (u64 gpa, u64 npages);
+-- 
+2.55.0
+
