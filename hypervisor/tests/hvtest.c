@@ -236,6 +236,12 @@ print_state (EFI_SYSTEM_TABLE *st, const char *tag)
 		put_hex (st, state.regions[0].npages);
 		out (st, L" kind=");
 		put_hex (st, state.regions[0].kind);
+		out (st, L" hash_valid=");
+		put_hex (st, state.regions[0].hash_valid);
+		out (st, L" hash=");
+		put_hex (st, *(UINT64 *)state.regions[0].hash);
+		out (st, L" ");
+		put_hex (st, *(UINT64 *)(state.regions[0].hash + 8));
 		out (st, L"\r\n");
 	}
 }
@@ -320,6 +326,7 @@ efi_main (EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 	UINT32 *p = (UINT32 *)info_buf;
 	EFI_PHYSICAL_ADDRESS page_addr = 0;
 	volatile UINT64 *page;
+	UINTN i;
 	UINT64 before, after;
 
 	(void)image;
@@ -360,7 +367,8 @@ efi_main (EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 			__asm__ __volatile__("pause");
 	}
 	page = (volatile UINT64 *)(UINTN)page_addr;
-	*page = 0x1122334455667788ULL;
+	for (i = 0; i < 512; i++)
+		page[i] = 0x1122334455667788ULL;
 
 	out (st, L"hvtest: SEAL_PAGES gpa=");
 	put_hex (st, (UINT64)page_addr);

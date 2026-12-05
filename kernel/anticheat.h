@@ -15,10 +15,13 @@ extern unsigned long (*kallsyms_lookup_name_fn)(const char *name);
 
 int ebpf_guard_init(void);
 void ebpf_guard_exit(void);
+unsigned int ac_lsm_shim_count(void);
+const char *ac_lsm_shim_name(unsigned int i);
 
 int ac_hv_init(void);
 bool ac_hv_present(void);
 int ac_hv_seal(const struct ac_seal_desc *descs, unsigned int count);
+int ac_hv_attest(void);
 
 int ac_link_hold_init(void);
 void ac_link_hold_exit(void);

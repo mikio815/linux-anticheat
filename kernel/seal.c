@@ -17,11 +17,29 @@
 static struct ac_seal_desc descs[AC_MAX_SEAL_REGIONS];
 static unsigned int desc_count;
 
+static bool seal_lab;
+module_param(seal_lab, bool, 0444);
+MODULE_PARM_DESC(seal_lab, "seal all kernel .text/rodata (lab only, unsafe)");
+
 static unsigned long ac_virt_to_phys(unsigned long addr)
 {
 	phys_addr_t phys = slow_virt_to_phys((void *)addr);
 
 	return (unsigned long)phys;
+}
+
+static bool ac_page_covered(unsigned long phys)
+{
+	unsigned int i;
+
+	for (i = 0; i < desc_count; i++) {
+		u64 start = descs[i].gpa;
+		u64 end = start + (u64)descs[i].npages * PAGE_SIZE;
+
+		if (phys >= start && phys < end)
+			return true;
+	}
+	return false;
 }
 
 static void ac_add_range(unsigned long start, unsigned long end, u16 kind)
@@ -40,6 +58,10 @@ static void ac_add_range(unsigned long start, unsigned long end, u16 kind)
 					    addr);
 			continue;
 		}
+
+		/* Keep overlapping LSM/dispatch pages from being counted twice. */
+		if (ac_page_covered(phys))
+			continue;
 
 		if (desc_count) {
 			d = &descs[desc_count - 1];
@@ -100,6 +122,30 @@ static void collect_module_text(void)
 		  AC_REGION_MODULE_TEXT);
 }
 
+/* Tier 1: the fentry sites that enter the anti-cheat's BPF LSM programs.
+ * Page granularity: a 4 KiB page may hold other functions too. */
+static void collect_lsm_hook_pages(void)
+{
+	unsigned int i, n = ac_lsm_shim_count();
+
+	for (i = 0; i < n; i++) {
+		const char *name = ac_lsm_shim_name(i);
+		unsigned long addr;
+
+		if (!name)
+			continue;
+		addr = kallsyms_lookup_name_fn(name);
+		if (!addr) {
+			pr_warn("anticheat: cannot resolve %s for LSM seal\n",
+				name);
+			continue;
+		}
+		ac_add_range(addr & PAGE_MASK,
+			     (addr & PAGE_MASK) + PAGE_SIZE,
+			     AC_REGION_LSM_HOOK);
+	}
+}
+
 int ac_seal_init(void)
 {
 	unsigned int i, pages = 0;
@@ -107,10 +153,23 @@ int ac_seal_init(void)
 
 	desc_count = 0;
 
-	collect_symbol_range("_stext", "_etext", AC_REGION_KERNEL_TEXT);
-	collect_symbol_range("__start_rodata", "__end_rodata",
-			     AC_REGION_KERNEL_RODATA);
+	/* Tier 0: the KM's own text. It stays R+X and is pinned below. */
 	collect_module_text();
+
+	/* Tier 1: BPF LSM fentry pages. Only after every link is held. */
+	if (ac_link_hold_ready())
+		collect_lsm_hook_pages();
+	else
+		pr_info("anticheat: eBPF hooks not all held; Tier 1 seal skipped\n");
+
+	/* Optional broad .text/rodata seal for lab testing. */
+	if (seal_lab) {
+		pr_warn("anticheat: seal_lab=1: sealing all kernel .text/rodata (test only)\n");
+		collect_symbol_range("_stext", "_etext",
+				     AC_REGION_KERNEL_TEXT);
+		collect_symbol_range("__start_rodata", "__end_rodata",
+				     AC_REGION_KERNEL_RODATA);
+	}
 
 	for (i = 0; i < desc_count; i++)
 		pages += descs[i].npages;
@@ -126,15 +185,6 @@ int ac_seal_init(void)
 		return 0;
 	}
 
-	/*
-	 * Sealing .text before the hooks are attached makes them impossible to
-	 * attach afterwards. Require every expected link to be held first.
-	 */
-	if (!ac_link_hold_ready()) {
-		pr_warn("anticheat: eBPF hooks are not all held; seal skipped\n");
-		return 0;
-	}
-
 	ret = ac_hv_seal(descs, desc_count);
 	if (ret) {
 		pr_err("anticheat: HV seal failed: %d\n", ret);
@@ -143,6 +193,7 @@ int ac_seal_init(void)
 
 	pr_info("anticheat: HV seal ok (%u regions, %u pages)\n",
 		desc_count, pages);
+	ac_hv_attest();
 
 	/*
 	 * A sealed page must never be freed and reused as writable memory.

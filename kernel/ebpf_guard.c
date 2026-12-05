@@ -92,6 +92,20 @@ static struct shim_rec shims[] = {
 	{ .name = "bpf_lsm_task_kill" },
 };
 
+unsigned int
+ac_lsm_shim_count(void)
+{
+	return sizeof(shims) / sizeof(shims[0]);
+}
+
+const char *
+ac_lsm_shim_name(unsigned int i)
+{
+	if (i >= sizeof(shims) / sizeof(shims[0]))
+		return NULL;
+	return shims[i].name;
+}
+
 /* An attached shim reaches its trampoline by a call or a jump; a detached one
  * is all nop. Used only to tell those two apart in a report -- the comparison
  * itself is a memcmp and decodes nothing. */

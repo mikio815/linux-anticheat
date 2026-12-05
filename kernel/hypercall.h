@@ -32,6 +32,7 @@
 #define AC_REGION_BPF_JIT       4
 #define AC_REGION_BPF_TRAMP     5
 #define AC_REGION_GUARD_DATA    6
+#define AC_REGION_LSM_HOOK      7
 #define AC_REGION_TEST          255
 
 #define AC_HC_CAP_SEAL   (1ull << 0)

@@ -1,0 +1,95 @@
+From 54e1976a51e7f14cfd128700b61a6584588a450d Mon Sep 17 00:00:00 2001
+From: anticheat <anticheat@localhost>
+Date: Thu, 3 Dec 2026 06:09:48 +0000
+Subject: [PATCH 6/6] anticheat: hash sealed regions in ATTEST
+
+---
+ core/x86/anticheat.c | 31 ++++++++++++++++++++++++++++++-
+ core/x86/anticheat.h |  1 +
+ 2 files changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/core/x86/anticheat.c b/core/x86/anticheat.c
+index 137776f..9afcabd 100644
+--- a/core/x86/anticheat.c
++++ b/core/x86/anticheat.c
+@@ -32,6 +32,11 @@
+ 
+ #define AC_PAGE_SIZE 4096
+ 
++/* OpenSSL one-shot SHA-256, linked from crypto/output.a.  The OpenSSL header
++ * is not on the core include path, so declare the stable ABI here. */
++extern unsigned char *SHA256 (const unsigned char *d, size_t n,
++			      unsigned char *md);
++
+ #define AC_EPERM  1
+ #define AC_EIO    5
+ #define AC_EFAULT 14
+@@ -43,6 +48,8 @@ struct sealed_range {
+ 	u64 gpa;
+ 	u64 npages;
+ 	u16 kind;
++	u8 hash[AC_HASH_SIZE];
++	u32 hash_valid;
+ };
+ 
+ static struct sealed_range sealed[AC_MAX_SEAL_REGIONS];
+@@ -92,6 +99,22 @@ anticheat_range_sealed (u64 gpa, u64 size)
+ 	return false;
+ }
+ 
++static int
++ac_hash_range (u64 gpa, u64 npages, u8 *hash)
++{
++	u64 len = npages * AC_PAGE_SIZE;
++	void *p;
++
++	if (!npages || len > 0xffffffffULL)
++		return 0;
++	p = mapmem_hphys (gpa, (uint)len, 0);
++	if (!p)
++		return 0;
++	SHA256 (p, (size_t)len, hash);
++	unmapmem (p, (uint)len);
++	return 1;
++}
++
+ static int
+ ac_add_seals (const struct ac_seal_desc *descs, unsigned int count)
+ {
+@@ -109,6 +132,9 @@ ac_add_seals (const struct ac_seal_desc *descs, unsigned int count)
+ 		sealed[n].gpa = descs[i].gpa;
+ 		sealed[n].npages = descs[i].npages;
+ 		sealed[n].kind = descs[i].kind;
++		sealed[n].hash_valid = ac_hash_range (descs[i].gpa,
++						      descs[i].npages,
++						      sealed[n].hash);
+ 		pages += descs[i].npages;
+ 		n++;
+ 	}
+@@ -270,7 +296,10 @@ ac_attest (ulong gpa, ulong size)
+ 		v->regions[i].npages = sealed[i].npages;
+ 		v->regions[i].kind = sealed[i].kind;
+ 		v->regions[i].flags = AC_SEAL_FLAG_RX;
+-		v->regions[i].hash_valid = 0;
++		v->regions[i].hash_valid = sealed[i].hash_valid;
++		if (sealed[i].hash_valid)
++			memcpy (v->regions[i].hash, sealed[i].hash,
++				AC_HASH_SIZE);
+ 	}
+ 
+ 	unmapmem (p, sizeof (*v));
+diff --git a/core/x86/anticheat.h b/core/x86/anticheat.h
+index 8dc27b6..8272b8a 100644
+--- a/core/x86/anticheat.h
++++ b/core/x86/anticheat.h
+@@ -28,6 +28,7 @@
+ #define AC_REGION_BPF_JIT       4
+ #define AC_REGION_BPF_TRAMP     5
+ #define AC_REGION_GUARD_DATA    6
++#define AC_REGION_LSM_HOOK      7
+ #define AC_REGION_TEST          255
+ 
+ struct ac_hv_info {
+-- 
+2.55.0
+

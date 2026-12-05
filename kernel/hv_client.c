@@ -9,6 +9,7 @@
  */
 
 #include <linux/errno.h>
+#include <linux/gfp.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -63,6 +64,44 @@ int ac_hv_seal(const struct ac_seal_desc *descs, unsigned int count)
 	kfree(req);
 
 	return (s64)ret < 0 ? (int)ret : 0;
+}
+
+/*
+ * The state vector is 7376 bytes, so use one physically contiguous order-1
+ * allocation; kmalloc() does not guarantee that for a multi-page buffer.
+ */
+int ac_hv_attest(void)
+{
+	struct ac_state_vector *v;
+	unsigned int i;
+	u64 ret;
+
+	if (!ac_hv_found)
+		return -ENODEV;
+
+	v = (void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, 1);
+	if (!v)
+		return -ENOMEM;
+
+	ret = ac_vmcall(AC_HC_ATTEST, virt_to_phys(v), sizeof(*v), 0);
+	if ((s64)ret < 0) {
+		pr_err("anticheat: HV ATTEST failed: %lld\n", (s64)ret);
+		free_pages((unsigned long)v, 1);
+		return (int)ret;
+	}
+
+	pr_info("anticheat: HV attest: sealed_pages=%llu ept_violations=%llu dma_sealed_pages=%llu regions=%u\n",
+		v->sealed_pages, v->ept_violations, v->dma_sealed_pages,
+		v->region_count);
+	for (i = 0; i < v->region_count && i < 8; i++) {
+		pr_info("anticheat: seal[%u] gpa=0x%llx npages=%u kind=%u hash_valid=%u hash=%8phN\n",
+			i, v->regions[i].gpa, v->regions[i].npages,
+			v->regions[i].kind, v->regions[i].hash_valid,
+			v->regions[i].hash);
+	}
+
+	free_pages((unsigned long)v, 1);
+	return 0;
 }
 
 int ac_hv_init(void)
