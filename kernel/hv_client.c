@@ -121,6 +121,8 @@ int ac_hv_attest(void)
 		v->region_count, v->flags);
 	pr_info("anticheat: boot_id=%16phN timestamp_ns=%llu nonce=%16phN\n",
 		v->boot_id, v->timestamp_ns, v->nonce);
+	pr_info("anticheat: sig_alg=%u pubkey=%8phN signature=%8phN\n",
+		v->sig_alg, v->pubkey, v->signature);
 	for (i = 0; i < v->region_count && i < 8; i++) {
 		pr_info("anticheat: seal[%u] gpa=0x%llx npages=%u kind=%u hash_valid=%u hash=%8phN\n",
 			i, v->regions[i].gpa, v->regions[i].npages,

@@ -4,6 +4,7 @@
 #define AC_HC_GET_INFO   0x41430001ULL
 #define AC_HC_SEAL_PAGES 0x41430002ULL
 #define AC_HC_ATTEST     0x41430003ULL
+#define AC_HC_GET_PUBKEY 0x41430004ULL
 
 #define AC_MAX_SEAL_REGIONS 128
 #define AC_REGION_TEST 255
@@ -220,6 +221,8 @@ print_state (EFI_SYSTEM_TABLE *st, const char *tag)
 	put_hex (st, state.version);
 	out (st, L" size=");
 	put_hex (st, state.size);
+	out (st, L" sig_alg=");
+	put_hex (st, state.sig_alg);
 	out (st, L" sealed_pages=");
 	put_hex (st, state.sealed_pages);
 	out (st, L" ept_violations=");
@@ -241,6 +244,14 @@ print_state (EFI_SYSTEM_TABLE *st, const char *tag)
 	put_hex (st, state.timestamp_ns);
 	out (st, L" flags=");
 	put_hex (st, state.flags);
+	out (st, L" pubkey=");
+	put_hex (st, *(UINT64 *)state.pubkey);
+	out (st, L" ");
+	put_hex (st, *(UINT64 *)(state.pubkey + 8));
+	out (st, L"\r\n    sig=");
+	put_hex (st, *(UINT64 *)state.signature);
+	out (st, L" ");
+	put_hex (st, *(UINT64 *)(state.signature + 8));
 	out (st, L"\r\n");
 	if (state.region_count) {
 		out (st, L"    region0: gpa=");
@@ -339,6 +350,7 @@ efi_main (EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 	UINT32 *p = (UINT32 *)info_buf;
 	EFI_PHYSICAL_ADDRESS page_addr = 0;
 	volatile UINT64 *page;
+	UINT8 pubkey[32] = {};
 	UINTN i;
 	UINT64 before, after;
 
@@ -364,6 +376,8 @@ efi_main (EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 		put_hex (st, p[0]);
 		out (st, L" max_regions=");
 		put_hex (st, p[1]);
+		out (st, L" sig_alg=");
+		put_hex (st, p[3]);
 		out (st, L" caps=");
 		put_hex (st, *(UINT64 *)(info_buf + 16));
 		out (st, L" build=");
@@ -414,6 +428,27 @@ efi_main (EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 	out (st, L"\r\n");
 	if (ret == 0)
 		print_state (st, "before");
+
+	out (st, L"hvtest: VMCALL GET_PUBKEY\r\n");
+	ret = vmcall (AC_HC_GET_PUBKEY, (UINT64)(UINTN)pubkey,
+		      sizeof (pubkey));
+	out (st, L"  ret=");
+	put_hex (st, ret);
+	if (ret == 0) {
+		UINT8 match = 1;
+		UINTN j;
+
+		for (j = 0; j < 32; j++)
+			if (pubkey[j] != state.pubkey[j])
+				match = 0;
+		out (st, L" pubkey=");
+		put_hex (st, *(UINT64 *)pubkey);
+		out (st, L" ");
+		put_hex (st, *(UINT64 *)(pubkey + 8));
+		out (st, L" match=");
+		put_hex (st, match);
+	}
+	out (st, L"\r\n");
 
 	install_pf_handler ();
 	ac_pf_addr = (UINT64)page_addr;

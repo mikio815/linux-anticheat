@@ -40,6 +40,10 @@
 
 #define AC_HC_CAP_SEAL   (1ull << 0)
 #define AC_HC_CAP_ATTEST (1ull << 1)
+#define AC_HC_CAP_SIGN   (1ull << 2)
+
+#define AC_SIG_NONE    0
+#define AC_SIG_ED25519 1
 
 struct ac_hv_info {
 	__u32 version;
