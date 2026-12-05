@@ -33,33 +33,64 @@ static struct idr *link_idr_ptr;
 /*
  * bpf_prog_aux->name is truncated to BPF_OBJ_NAME_LEN - 1. These are the
  * kernel-side names of the anti-cheat programs. Keep in step with
- * ebpf/src/lsm_*.rs and sched_exec.rs.
+ * ebpf/src/lsm_*.rs and sched_exec.rs. The hook is the attach_func_name the
+ * kernel resolves from BTF; it is what makes the name check meaningful.
  */
-static const char *const our_names[] = {
-	"ptrace_access_c",
-	"ptrace_traceme",
-	"file_mprotect",
-	"mmap_file",
-	"task_kill",
-	"bpf_map_fd",
-	"bpf_prog_fd",
-	"bpf_hook",
-	"sched_process_e",
+struct our_prog {
+	const char *name;
+	const char *hook;
+	enum bpf_prog_type type;
 };
 
-static bool is_our_name(const char *name)
+static const struct our_prog our_progs[] = {
+	{ "ptrace_access_c", "bpf_lsm_ptrace_access_check",
+	  BPF_PROG_TYPE_LSM },
+	{ "ptrace_traceme", "bpf_lsm_ptrace_traceme", BPF_PROG_TYPE_LSM },
+	{ "file_mprotect", "bpf_lsm_file_mprotect", BPF_PROG_TYPE_LSM },
+	{ "mmap_file", "bpf_lsm_mmap_file", BPF_PROG_TYPE_LSM },
+	{ "task_kill", "bpf_lsm_task_kill", BPF_PROG_TYPE_LSM },
+	{ "bpf_map_fd", "bpf_lsm_bpf_map", BPF_PROG_TYPE_LSM },
+	{ "bpf_prog_fd", "bpf_lsm_bpf_prog", BPF_PROG_TYPE_LSM },
+	{ "bpf_hook", "bpf_lsm_bpf", BPF_PROG_TYPE_LSM },
+	{ "sched_process_e", NULL, BPF_PROG_TYPE_RAW_TRACEPOINT },
+};
+
+static const struct our_prog *find_our_prog(const char *name)
 {
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(our_names); i++)
-		if (!strncmp(name, our_names[i], strlen(our_names[i])))
-			return true;
-	return false;
+	for (i = 0; i < ARRAY_SIZE(our_progs); i++)
+		if (!strcmp(name, our_progs[i].name))
+			return &our_progs[i];
+	return NULL;
 }
 
 bool ac_is_our_prog_name(const char *name)
 {
-	return is_our_name(name);
+	return find_our_prog(name) != NULL;
+}
+
+static bool
+verify_link(const struct bpf_link *link, const struct our_prog *op)
+{
+	if (link->prog->type != op->type)
+		return false;
+
+	if (op->hook) {
+		if (link->type != BPF_LINK_TYPE_TRACING)
+			return false;
+		if (link->attach_type != BPF_LSM_MAC)
+			return false;
+		if (!link->prog->aux->attach_func_name)
+			return false;
+		if (strcmp(link->prog->aux->attach_func_name, op->hook))
+			return false;
+	} else {
+		if (link->type != BPF_LINK_TYPE_RAW_TRACEPOINT)
+			return false;
+	}
+
+	return true;
 }
 
 static int link_cb(int id, void *p, void *data)
@@ -68,10 +99,20 @@ static int link_cb(int id, void *p, void *data)
 	struct held_link *h;
 	unsigned int i;
 
+	const struct our_prog *op;
+
 	if (!link || !link->prog || !link->prog->aux)
 		return 0;
-	if (!is_our_name(link->prog->aux->name))
+	op = find_our_prog(link->prog->aux->name);
+	if (!op)
 		return 0;
+	if (!verify_link(link, op)) {
+		pr_warn_ratelimited("anticheat: rejecting link id=%d prog=%s type=%u attach=%u/%s\n",
+			id, link->prog->aux->name, link->prog->type,
+			link->attach_type,
+			link->prog->aux->attach_func_name ?: "?");
+		return 0;
+	}
 
 	for (i = 0; i < held_count; i++)
 		if (held[i].link == link)
@@ -122,7 +163,7 @@ int ac_link_hold_init(void)
 
 bool ac_link_hold_ready(void)
 {
-	return held_count >= ARRAY_SIZE(our_names);
+	return held_count >= ARRAY_SIZE(our_progs);
 }
 
 void ac_link_check(void)
