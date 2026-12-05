@@ -38,7 +38,6 @@ async fn main() -> Result<()> {
         anyhow::bail!("root required");
     }
 
-
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         anyhow::bail!("usage: anticheat <game_binary> [args...]");
@@ -111,7 +110,6 @@ async fn main() -> Result<()> {
     let game_pid = child.id().context("failed to get game pid")? as u32;
     // eBPF registers into PROTECTED_PROCS when it observes exec (with start_time)
     info!("game pid={} spawned", game_pid);
-
 
     let ring_buf: RingBuf<MapData> = RingBuf::try_from(
         bpf.take_map("EVENTS").context("EVENTS not found")?,
