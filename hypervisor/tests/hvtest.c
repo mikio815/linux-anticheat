@@ -1,4 +1,5 @@
 #include <Uefi.h>
+#include <Protocol/PciIo.h>
 
 #define AC_HC_GET_INFO   0x41430001ULL
 #define AC_HC_SEAL_PAGES 0x41430002ULL
@@ -239,6 +240,76 @@ print_state (EFI_SYSTEM_TABLE *st, const char *tag)
 	}
 }
 
+static EFI_GUID pci_io_guid = EFI_PCI_IO_PROTOCOL_GUID;
+static UINT64 edu_src __attribute__((aligned(8))) = 0xfeedfacedeadbeefULL;
+
+static EFI_PCI_IO_PROTOCOL *
+edu_find (EFI_SYSTEM_TABLE *st)
+{
+	EFI_HANDLE *handles = NULL;
+	EFI_PCI_IO_PROTOCOL *pciio = NULL;
+	EFI_STATUS s;
+	UINTN count = 0, i;
+	UINT16 vendor, device;
+
+	s = st->BootServices->LocateHandleBuffer (ByProtocol, &pci_io_guid, NULL,
+						  &count, &handles);
+	if (EFI_ERROR (s))
+		return NULL;
+
+	for (i = 0; i < count; i++) {
+		EFI_PCI_IO_PROTOCOL *p;
+
+		s = st->BootServices->HandleProtocol (handles[i], &pci_io_guid,
+						      (void **)&p);
+		if (EFI_ERROR (s))
+			continue;
+		vendor = device = 0;
+		p->Pci.Read (p, EfiPciIoWidthUint16, 0, 1, &vendor);
+		p->Pci.Read (p, EfiPciIoWidthUint16, 2, 1, &device);
+		if (vendor == 0x1234 && device == 0x11e8) {
+			pciio = p;
+			break;
+		}
+	}
+	st->BootServices->FreePool (handles);
+	return pciio;
+}
+
+/* One edu DMA transfer. dir=0: memory -> device buffer, dir=1: buffer -> memory. */
+static BOOLEAN
+edu_dma (EFI_SYSTEM_TABLE *st, EFI_PCI_IO_PROTOCOL *pciio, UINT64 src,
+	 UINT64 dst, UINT64 cnt, UINT64 dir, UINT64 *cmd_out)
+{
+	UINT64 supports = 0, attrs, cmd, cmdval = 1;
+	UINTN i;
+	EFI_STATUS s;
+
+	s = pciio->Attributes (pciio, EfiPciIoAttributeOperationSupported, 0,
+			       &supports);
+	attrs = supports & (EFI_PCI_IO_ATTRIBUTE_MEMORY |
+			    EFI_PCI_IO_ATTRIBUTE_BUS_MASTER);
+	pciio->Attributes (pciio, EfiPciIoAttributeOperationEnable, attrs,
+			   NULL);
+
+	pciio->Mem.Write (pciio, EfiPciIoWidthUint64, 0, 0x80, 1, &src);
+	pciio->Mem.Write (pciio, EfiPciIoWidthUint64, 0, 0x88, 1, &dst);
+	pciio->Mem.Write (pciio, EfiPciIoWidthUint64, 0, 0x90, 1, &cnt);
+	cmd = 0x1 | (dir ? 0x2 : 0);
+	pciio->Mem.Write (pciio, EfiPciIoWidthUint64, 0, 0x98, 1, &cmd);
+
+	for (i = 0; i < 1000; i++) {
+		st->BootServices->Stall (1000);
+		pciio->Mem.Read (pciio, EfiPciIoWidthUint64, 0, 0x98, 1,
+				 &cmdval);
+		if (!(cmdval & 1))
+			break;
+	}
+	if (cmd_out)
+		*cmd_out = cmdval;
+	return !EFI_ERROR (s);
+}
+
 EFI_STATUS
 EFIAPI
 efi_main (EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
@@ -340,6 +411,40 @@ efi_main (EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 	out (st, L" unchanged=");
 	put_hex (st, before == after);
 	out (st, L"\r\n");
+
+	out (st, L"hvtest: edu DMA to sealed page\r\n");
+	{
+		EFI_PCI_IO_PROTOCOL *edu = edu_find (st);
+		UINT64 cmd1 = 0, cmd2 = 0;
+		UINT64 before_dma = *page, after_dma;
+
+		if (!edu) {
+			out (st, L"  edu device not found; skipped\r\n");
+		} else {
+			out (st, L"  src=");
+			put_hex (st, (UINT64)(UINTN)&edu_src);
+			out (st, L" dst=");
+			put_hex (st, (UINT64)page_addr);
+			out (st, L"\r\n");
+			edu_dma (st, edu, (UINT64)(UINTN)&edu_src, 0x40000,
+				 8, 0, &cmd1);
+			edu_dma (st, edu, 0x40000, (UINT64)page_addr, 8, 1,
+				 &cmd2);
+			st->BootServices->Stall (300 * 1000);
+			after_dma = *page;
+			out (st, L"  cmd1=");
+			put_hex (st, cmd1);
+			out (st, L" cmd2=");
+			put_hex (st, cmd2);
+			out (st, L" before=");
+			put_hex (st, before_dma);
+			out (st, L" after=");
+			put_hex (st, after_dma);
+			out (st, L" changed=");
+			put_hex (st, before_dma != after_dma);
+			out (st, L"\r\n");
+		}
+	}
 
 	out (st, L"hvtest: ATTEST after write\r\n");
 	state.version = 0;
