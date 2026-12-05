@@ -1,0 +1,529 @@
+From b31a516e3e40c6a50a79310cb9cd6321a8c18f6e Mon Sep 17 00:00:00 2001
+From: anticheat <anticheat@localhost>
+Date: Thu, 3 Dec 2026 03:57:23 +0000
+Subject: [PATCH 4/4] anticheat: add EPT page seal and violation counter
+
+---
+ core/x86/anticheat.c | 239 +++++++++++++++++++++++++++++++++++++++++--
+ core/x86/anticheat.h |  60 +++++++++++
+ core/x86/vt.h        |   1 +
+ core/x86/vt_ept.c    |  43 +++++++-
+ core/x86/vt_ept.h    |   2 +
+ core/x86/vt_main.c   |  14 +++
+ 6 files changed, 348 insertions(+), 11 deletions(-)
+
+diff --git a/core/x86/anticheat.c b/core/x86/anticheat.c
+index 8a6c129..d14c131 100644
+--- a/core/x86/anticheat.c
++++ b/core/x86/anticheat.c
+@@ -1,23 +1,22 @@
+ /*
+  * Anti-cheat hypervisor interface.
+  *
+- * CPUID leaf 0x40000000 identifies the self-HV. VMCALL carries the same
+- * commands as kernel/hypercall.h. GET_INFO is implemented first; the seal
+- * and attestation commands return ENOSYS until the EPT/IOMMU side exists.
++ * CPUID leaf 0x40010000 identifies the self-HV. VMCALL carries the same
++ * commands as kernel/hypercall.h. SEAL_PAGES drops EPT write permission on
++ * a guest page range; ATTEST returns the counters HV itself observed.
+  */
+ 
+ #include <arch/vmmcall.h>
+ #include <core/mm.h>
++#include <core/printf.h>
++#include <core/spinlock.h>
+ #include <core/string.h>
+ 
+ #include "../phys.h"
+ #include "anticheat.h"
++#include "current.h"
++#include "vt_ept.h"
+ 
+-/*
+- * Use a dedicated leaf instead of overwriting 0x40000000. When BitVisor runs
+- * under KVM, the guest still needs KVM's 0x40000000 vendor string for
+- * paravirtual timer/IPI setup. The anti-cheat is identified separately.
+- */
+ #define AC_CPUID_LEAF    0x40010000
+ #define AC_CPUID_MAX     0x40010001
+ #define AC_CPUID_VERSION 0x40010001
+@@ -30,10 +29,122 @@
+ #define AC_SIG_NONE    0
+ #define AC_BUILD_ID    1
+ 
+-#define AC_EINVAL 22
++#define AC_PAGE_SIZE 4096
++
++#define AC_EPERM  1
++#define AC_EIO    5
+ #define AC_EFAULT 14
++#define AC_EINVAL 22
++#define AC_ENOSPC 28
+ #define AC_ENOSYS 38
+-#define AC_EPERM  1
++
++struct sealed_range {
++	u64 gpa;
++	u64 npages;
++	u16 kind;
++};
++
++static struct sealed_range sealed[AC_MAX_SEAL_REGIONS];
++static unsigned int sealed_count;
++static spinlock_t seal_lock = SPINLOCK_INITIALIZER;
++static u64 sealed_pages;
++static u64 ept_violations;
++static u64 ept_violation_logs;
++
++static bool
++seal_find (u64 gpa)
++{
++	unsigned int count = sealed_count;
++	unsigned int i;
++
++	for (i = 0; i < count; i++) {
++		u64 start = sealed[i].gpa;
++		u64 end = start + sealed[i].npages * AC_PAGE_SIZE;
++
++		if (gpa >= start && gpa < end)
++			return true;
++	}
++	return false;
++}
++
++bool
++anticheat_is_sealed (u64 gpa)
++{
++	return seal_find (gpa & ~(u64)(AC_PAGE_SIZE - 1));
++}
++
++bool
++anticheat_range_sealed (u64 gpa, u64 size)
++{
++	unsigned int count = sealed_count;
++	unsigned int i;
++	u64 end = gpa + size;
++
++	for (i = 0; i < count; i++) {
++		u64 start = sealed[i].gpa;
++		u64 rend = start + sealed[i].npages * AC_PAGE_SIZE;
++
++		if (gpa < rend && start < end)
++			return true;
++	}
++	return false;
++}
++
++static int
++ac_add_seals (const struct ac_seal_desc *descs, unsigned int count)
++{
++	unsigned int i, n;
++	u64 pages = 0;
++	int ret = 0;
++
++	spinlock_lock (&seal_lock);
++	n = sealed_count;
++	if (n + count > AC_MAX_SEAL_REGIONS) {
++		ret = -AC_ENOSPC;
++		goto out;
++	}
++	for (i = 0; i < count; i++) {
++		sealed[n].gpa = descs[i].gpa;
++		sealed[n].npages = descs[i].npages;
++		sealed[n].kind = descs[i].kind;
++		pages += descs[i].npages;
++		n++;
++	}
++	/* Publish the entries before the count; readers do not take the lock. */
++	__sync_synchronize ();
++	sealed_count = n;
++	sealed_pages += pages;
++out:
++	spinlock_unlock (&seal_lock);
++	return ret;
++}
++
++void
++anticheat_apply_pending_seals (void)
++{
++	unsigned int i, n;
++	u64 j;
++	bool applied = false;
++
++	if (!current->u.vt.ept)
++		return;
++
++	for (;;) {
++		n = sealed_count;
++		if (current->u.vt.seal_applied >= n)
++			break;
++		for (i = current->u.vt.seal_applied; i < n; i++) {
++			for (j = 0; j < sealed[i].npages; j++) {
++				vt_ept_seal_page (sealed[i].gpa +
++						  j * AC_PAGE_SIZE);
++				applied = true;
++			}
++		}
++		current->u.vt.seal_applied = n;
++	}
++	if (applied)
++		vt_ept_flush ();
++}
+ 
+ static int
+ ac_get_info (ulong gpa, ulong size)
+@@ -66,6 +177,95 @@ ac_get_info (ulong gpa, ulong size)
+ 	return 0;
+ }
+ 
++static int
++ac_seal_pages (ulong gpa, ulong size)
++{
++	struct ac_seal_req *req;
++	void *p;
++	unsigned int i;
++	int ret;
++
++	if (size < sizeof (*req))
++		return -AC_EINVAL;
++	if (gpa + size < gpa)
++		return -AC_EINVAL;
++	if (phys_overlapping_with_vmm (gpa, sizeof (*req)))
++		return -AC_EPERM;
++	if (!current->u.vt.ept)
++		return -AC_ENOSYS;
++
++	p = mapmem_hphys (gpa, sizeof (*req), MAPMEM_WRITE);
++	if (!p)
++		return -AC_EFAULT;
++	req = p;
++
++	if (req->version != AC_HC_VERSION || !req->count ||
++	    req->count > AC_MAX_SEAL_REGIONS) {
++		ret = -AC_EINVAL;
++		goto out;
++	}
++
++	for (i = 0; i < req->count; i++) {
++		u64 base = req->descs[i].gpa;
++		u64 pages = req->descs[i].npages;
++
++		if (!pages || (base & (AC_PAGE_SIZE - 1)) ||
++		    pages > (~0ULL / AC_PAGE_SIZE) ||
++		    base + pages * AC_PAGE_SIZE < base ||
++		    phys_overlapping_with_vmm (base,
++					       pages * AC_PAGE_SIZE)) {
++			ret = -AC_EINVAL;
++			goto out;
++		}
++	}
++
++	ret = ac_add_seals (req->descs, req->count);
++	if (!ret)
++		anticheat_apply_pending_seals ();
++
++out:
++	unmapmem (p, sizeof (*req));
++	return ret;
++}
++
++static int
++ac_attest (ulong gpa, ulong size)
++{
++	struct ac_state_vector *v;
++	void *p;
++	unsigned int i;
++
++	if (size < sizeof (*v))
++		return -AC_EINVAL;
++	if (gpa + size < gpa || phys_overlapping_with_vmm (gpa, sizeof (*v)))
++		return -AC_EPERM;
++
++	p = mapmem_hphys (gpa, sizeof (*v), MAPMEM_WRITE);
++	if (!p)
++		return -AC_EFAULT;
++
++	memset (p, 0, sizeof (*v));
++	v = p;
++	v->version = AC_HC_VERSION;
++	v->size = sizeof (*v);
++	v->build_id = AC_BUILD_ID;
++	v->sealed_pages = sealed_pages;
++	v->ept_violations = ept_violations;
++	v->region_count = sealed_count;
++	v->sig_alg = AC_SIG_NONE;
++
++	for (i = 0; i < sealed_count; i++) {
++		v->regions[i].gpa = sealed[i].gpa;
++		v->regions[i].npages = sealed[i].npages;
++		v->regions[i].kind = sealed[i].kind;
++		v->regions[i].flags = AC_SEAL_FLAG_RX;
++		v->regions[i].hash_valid = 0;
++	}
++
++	unmapmem (p, sizeof (*v));
++	return 0;
++}
++
+ bool
+ anticheat_cpuid (u32 leaf, u32 *a, u32 *b, u32 *c, u32 *d)
+ {
+@@ -86,6 +286,21 @@ anticheat_cpuid (u32 leaf, u32 *a, u32 *b, u32 *c, u32 *d)
+ 	return false;
+ }
+ 
++bool
++anticheat_ept_violation (u64 gpa, bool write)
++{
++	if (!write || !anticheat_is_sealed (gpa))
++		return false;
++
++	__sync_fetch_and_add (&ept_violations, 1);
++	if (ept_violation_logs < 8 || !(ept_violations & 0x3ff)) {
++		ept_violation_logs++;
++		printf ("(AC) EPT violation gpa=0x%llx count=%llu\n", gpa,
++			ept_violations);
++	}
++	return true;
++}
++
+ bool
+ anticheat_vmcall (void)
+ {
+@@ -109,7 +324,11 @@ anticheat_vmcall (void)
+ 		ret = ac_get_info (arg0, arg1);
+ 		break;
+ 	case AC_HC_SEAL_PAGES:
++		ret = ac_seal_pages (arg0, arg1);
++		break;
+ 	case AC_HC_ATTEST:
++		ret = ac_attest (arg0, arg1);
++		break;
+ 	case AC_HC_GET_PUBKEY:
+ 		ret = -AC_ENOSYS;
+ 		break;
+diff --git a/core/x86/anticheat.h b/core/x86/anticheat.h
+index d293aac..3dd52c6 100644
+--- a/core/x86/anticheat.h
++++ b/core/x86/anticheat.h
+@@ -14,6 +14,21 @@
+ #define AC_HC_CAP_ATTEST (1ULL << 1)
+ 
+ #define AC_MAX_SEAL_REGIONS 128
++#define AC_HASH_SIZE 32
++#define AC_PUBKEY_SIZE 32
++#define AC_SIG_SIZE 64
++#define AC_NONCE_SIZE 32
++#define AC_BOOT_ID_SIZE 16
++
++#define AC_SEAL_FLAG_RX (1U << 0)
++
++#define AC_REGION_KERNEL_TEXT   1
++#define AC_REGION_KERNEL_RODATA 2
++#define AC_REGION_MODULE_TEXT   3
++#define AC_REGION_BPF_JIT       4
++#define AC_REGION_BPF_TRAMP     5
++#define AC_REGION_GUARD_DATA    6
++#define AC_REGION_TEST          255
+ 
+ struct ac_hv_info {
+ 	u32 version;
+@@ -26,7 +41,52 @@ struct ac_hv_info {
+ 	char vendor[12];
+ };
+ 
++struct ac_seal_desc {
++	u64 gpa;
++	u32 npages;
++	u16 kind;
++	u16 flags;
++};
++
++struct ac_seal_req {
++	u32 version;
++	u32 count;
++	struct ac_seal_desc descs[AC_MAX_SEAL_REGIONS];
++};
++
++struct ac_seal_rec {
++	u64 gpa;
++	u32 npages;
++	u16 kind;
++	u16 flags;
++	u8 hash[AC_HASH_SIZE];
++	u32 hash_valid;
++	u32 reserved;
++};
++
++struct ac_state_vector {
++	u32 version;
++	u32 size;
++	u8 boot_id[AC_BOOT_ID_SIZE];
++	u8 nonce[AC_NONCE_SIZE];
++	u64 timestamp_ns;
++	u32 build_id;
++	u32 flags;
++	u64 sealed_pages;
++	u64 ept_violations;
++	u64 dma_faults;
++	u32 region_count;
++	u32 sig_alg;
++	struct ac_seal_rec regions[AC_MAX_SEAL_REGIONS];
++	u8 pubkey[AC_PUBKEY_SIZE];
++	u8 signature[AC_SIG_SIZE];
++};
++
+ bool anticheat_cpuid (u32 leaf, u32 *a, u32 *b, u32 *c, u32 *d);
+ bool anticheat_vmcall (void);
++bool anticheat_ept_violation (u64 gpa, bool write);
++bool anticheat_is_sealed (u64 gpa);
++bool anticheat_range_sealed (u64 gpa, u64 size);
++void anticheat_apply_pending_seals (void);
+ 
+ #endif
+diff --git a/core/x86/vt.h b/core/x86/vt.h
+index c181b5a..90171f8 100644
+--- a/core/x86/vt.h
++++ b/core/x86/vt.h
+@@ -81,6 +81,7 @@ struct vt {
+ 	void *saved_vmcs;
+ 	u16 vpid;
+ 	ulong spt_cr3;
++	unsigned int seal_applied;
+ 	bool handle_pagefault;
+ 	bool ept_available;
+ 	bool invept_available;
+diff --git a/core/x86/vt_ept.c b/core/x86/vt_ept.c
+index 5b2dbe0..925b0fd 100644
+--- a/core/x86/vt_ept.c
++++ b/core/x86/vt_ept.c
+@@ -35,6 +35,7 @@
+ #include <stdint.h>
+ #include "../mm.h"
+ #include "../phys.h"
++#include "anticheat.h"
+ #include "asm.h"
+ #include "constants.h"
+ #include "convert.h"
+@@ -303,11 +304,40 @@ vt_ept_map_page (struct vt_ept *ept, bool write, u64 gphys)
+ 		panic ("EPT: Writing to VMM memory.");
+ 	hattr = (cache_get_gmtrr_type (gphys) << EPTE_MT_SHIFT) |
+ 		EPTE_READEXEC | EPTE_WRITE;
+-	if (fakerom)
++	if (fakerom || anticheat_is_sealed (gphys))
+ 		hattr &= ~EPTE_WRITE;
+ 	*p = hphys | hattr;
+ }
+ 
++/* Map a page read-only and remember nothing here; the sealed range list is
++ * owned by anticheat.c. The caller must flush the EPT after a batch. */
++bool
++vt_ept_seal_page (u64 gphys)
++{
++	struct vt_ept *ept;
++	bool fakerom;
++	u64 hphys;
++	u32 hattr;
++	u64 *p;
++
++	ept = current->u.vt.ept;
++	if (!ept)
++		return false;
++	gphys &= ~(u64)(PAGESIZE - 1);
++	hphys = current->gmm.gp2hp (gphys, &fakerom) & ~PAGESIZE_MASK;
++	if (fakerom)
++		return false;
++	cur_move (ept, gphys);
++	p = cur_fill (ept, gphys, 0);
++	if (!(*p & EPTE_PRESENT_MASK)) {
++		hattr = (cache_get_gmtrr_type (gphys) << EPTE_MT_SHIFT) |
++			EPTE_READEXEC;
++		*p = hphys | hattr;
++	}
++	*p &= ~(u64)EPTE_WRITE;
++	return true;
++}
++
+ /* Note: You need to use "cur_move()" before using this function to move
+  * "cur" to "gphys". */
+ static bool
+@@ -319,6 +349,8 @@ vt_ept_map_2mpage (struct vt_ept *ept, u64 gphys)
+ 
+ 	if (ept->cur.level < 1)
+ 		return true;
++	if (anticheat_range_sealed (gphys & ~PAGESIZE2M_MASK, PAGESIZE2M))
++		return true;
+ 	hphys = current->gmm.gp2hp_2m (gphys & ~PAGESIZE2M_MASK);
+ 	if (hphys == GMM_GP2HP_2M_1G_FAIL)
+ 		return true;
+@@ -345,6 +377,8 @@ vt_ept_map_1gpage (struct vt_ept *ept, u64 gphys)
+ 		return true;
+ 	if (ept->cur.level < 2)
+ 		return true;
++	if (anticheat_range_sealed (gphys & ~PAGESIZE1G_MASK, PAGESIZE1G))
++		return true;
+ 	hphys = current->gmm.gp2hp_1g (gphys & ~PAGESIZE1G_MASK);
+ 	if (hphys == GMM_GP2HP_2M_1G_FAIL)
+ 		return true;
+@@ -500,6 +534,13 @@ vt_ept_tlbflush (void)
+ {
+ }
+ 
++void
++vt_ept_flush (void)
++{
++	if (current->u.vt.ept)
++		invept (current->u.vt.ept);
++}
++
+ void
+ vt_ept_updatecr3 (void)
+ {
+diff --git a/core/x86/vt_ept.h b/core/x86/vt_ept.h
+index 0d897fa..355063c 100644
+--- a/core/x86/vt_ept.h
++++ b/core/x86/vt_ept.h
+@@ -49,6 +49,8 @@ void vt_ept_clear (struct vt_ept *ept);
+ 
+ void vt_ept_init (void);
+ bool vt_ept_violation (bool write, u64 gphys, bool emulation);
++bool vt_ept_seal_page (u64 gphys);
++void vt_ept_flush (void);
+ void vt_ept_tlbflush (void);
+ void vt_ept_updatecr3 (void);
+ void vt_ept_clear_all (void);
+diff --git a/core/x86/vt_main.c b/core/x86/vt_main.c
+index 1358016..c642adc 100644
+--- a/core/x86/vt_main.c
++++ b/core/x86/vt_main.c
+@@ -1003,6 +1003,19 @@ do_ept_violation (void)
+ 	asm_vmread64 (VMCS_GUEST_PHYSICAL_ADDRESS, &gp);
+ 	if (eqe & EPT_VIOLATION_EXIT_QUAL_NMI_UNBLOCKING_DUE_TO_IRET_BIT)
+ 		set_blocking_by_nmi ();
++	if (anticheat_ept_violation (gp,
++				     !!(eqe & EPT_VIOLATION_EXIT_QUAL_WRITE_BIT))) {
++		u64 linear;
++		ulong err = 0x1; /* page-protection violation */
++
++		asm_vmread64 (VMCS_GUEST_LINEAR_ADDR, &linear);
++		if (eqe & EPT_VIOLATION_EXIT_QUAL_WRITE_BIT)
++			err |= 0x2;
++		if (!is_cpl0 ())
++			err |= 0x4;
++		current->vmctl.generate_pagefault (err, linear);
++		return;
++	}
+ 	vt_paging_npf (!!(eqe & EPT_VIOLATION_EXIT_QUAL_WRITE_BIT), gp, true);
+ }
+ 
+@@ -1175,6 +1188,7 @@ vt__exit_reason (void)
+ 	asm_vmread (VMCS_EXIT_REASON, &exit_reason);
+ 	if (exit_reason & EXIT_REASON_VMENTRY_FAILURE_BIT)
+ 		panic ("Fatal error: VM Entry failure.");
++	anticheat_apply_pending_seals ();
+ 	switch (exit_reason & EXIT_REASON_MASK) {
+ 	case EXIT_REASON_MOV_CR:
+ 		do_mov_cr ();
+-- 
+2.55.0
+

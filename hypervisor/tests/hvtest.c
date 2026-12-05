@@ -1,8 +1,111 @@
 #include <Uefi.h>
 
-#define AC_HC_GET_INFO 0x41430001ULL
+#define AC_HC_GET_INFO   0x41430001ULL
+#define AC_HC_SEAL_PAGES 0x41430002ULL
+#define AC_HC_ATTEST     0x41430003ULL
+
+#define AC_MAX_SEAL_REGIONS 128
+#define AC_REGION_TEST 255
+
+struct ac_hv_info {
+	UINT32 version;
+	UINT32 max_regions;
+	UINT32 hash_alg;
+	UINT32 sig_alg;
+	UINT64 caps;
+	UINT32 build_id;
+	UINT32 reserved;
+	char vendor[12];
+};
+
+struct ac_seal_desc {
+	UINT64 gpa;
+	UINT32 npages;
+	UINT16 kind;
+	UINT16 flags;
+};
+
+struct ac_seal_req {
+	UINT32 version;
+	UINT32 count;
+	struct ac_seal_desc descs[AC_MAX_SEAL_REGIONS];
+};
+
+struct ac_seal_rec {
+	UINT64 gpa;
+	UINT32 npages;
+	UINT16 kind;
+	UINT16 flags;
+	UINT8 hash[32];
+	UINT32 hash_valid;
+	UINT32 reserved;
+};
+
+struct ac_state_vector {
+	UINT32 version;
+	UINT32 size;
+	UINT8 boot_id[16];
+	UINT8 nonce[32];
+	UINT64 timestamp_ns;
+	UINT32 build_id;
+	UINT32 flags;
+	UINT64 sealed_pages;
+	UINT64 ept_violations;
+	UINT64 dma_faults;
+	UINT32 region_count;
+	UINT32 sig_alg;
+	struct ac_seal_rec regions[AC_MAX_SEAL_REGIONS];
+	UINT8 pubkey[32];
+	UINT8 signature[64];
+};
 
 static UINT8 info_buf[256] __attribute__((aligned(8)));
+static struct ac_seal_req seal_req __attribute__((aligned(16)));
+static struct ac_state_vector state __attribute__((aligned(16)));
+
+volatile UINT64 ac_pf_addr;
+volatile UINT8 ac_pf_hit;
+
+extern char ac_pf_entry[];
+extern void ac_denied_write(void *p, UINT64 v);
+
+/*
+ * The faulting instruction is the first instruction of ac_denied_write
+ * (48 89 37 = mov %rsi,(%rdi)), so the handler skips exactly 3 bytes.
+ * R9-R11 are caller-saved and safe to clobber at a function entry.
+ */
+__asm__(
+	".text\n"
+	".globl ac_pf_entry\n"
+	"ac_pf_entry:\n"
+	"	movq %cr2, %r11\n"
+	"	movq ac_pf_addr(%rip), %r10\n"
+	"	cmpq %r10, %r11\n"
+	"	jne 1f\n"
+	"	leaq 8(%rsp), %r10\n"
+	"	movq (%r10), %r11\n"
+	"	leaq ac_denied_write(%rip), %r9\n"
+	"	cmpq %r9, %r11\n"
+	"	jne 1f\n"
+	"	addq $3, (%r10)\n"
+	"	movb $1, ac_pf_hit(%rip)\n"
+	"	addq $8, %rsp\n"
+	"	iretq\n"
+	"1:\n"
+	"	movb $2, ac_pf_hit(%rip)\n"
+	"2:\n"
+	"	cli\n"
+	"	hlt\n"
+	"	jmp 2b\n"
+);
+
+__asm__(
+	".text\n"
+	".globl ac_denied_write\n"
+	"ac_denied_write:\n"
+	"	.byte 0x48,0x89,0x37\n"
+	"	ret\n"
+);
 
 static void
 out (EFI_SYSTEM_TABLE *st, CHAR16 *s)
@@ -58,6 +161,81 @@ vmcall (UINT64 cmd, UINT64 a0, UINT64 a1)
 	return ret;
 }
 
+struct idt_gate {
+	UINT16 off_low;
+	UINT16 sel;
+	UINT8 ist;
+	UINT8 attr;
+	UINT16 off_mid;
+	UINT32 off_high;
+	UINT32 reserved;
+} __attribute__((packed));
+
+struct idt_reg {
+	UINT16 limit;
+	UINT64 base;
+} __attribute__((packed));
+
+static struct idt_gate saved_pf_gate;
+static struct idt_gate *idt_base;
+
+static void
+install_pf_handler (void)
+{
+	struct idt_reg idtr;
+	struct idt_gate g;
+	UINT64 h = (UINT64)(UINTN)ac_pf_entry;
+	UINT64 flags;
+
+	__asm__ __volatile__("sidt %0" : "=m"(idtr));
+	idt_base = (struct idt_gate *)(UINTN)idtr.base;
+	saved_pf_gate = idt_base[14];
+	g = saved_pf_gate;
+	g.off_low = h & 0xffff;
+	g.off_mid = (h >> 16) & 0xffff;
+	g.off_high = (h >> 32) & 0xffffffff;
+	__asm__ __volatile__("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+	idt_base[14] = g;
+	__asm__ __volatile__("pushq %0; popfq" :: "r"(flags) : "memory", "cc");
+}
+
+static void
+restore_pf_handler (void)
+{
+	UINT64 flags;
+
+	__asm__ __volatile__("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+	idt_base[14] = saved_pf_gate;
+	__asm__ __volatile__("pushq %0; popfq" :: "r"(flags) : "memory", "cc");
+}
+
+static void
+print_state (EFI_SYSTEM_TABLE *st, const char *tag)
+{
+	out (st, L"  ");
+	put_ascii (st, tag);
+	out (st, L": version=");
+	put_hex (st, state.version);
+	out (st, L" size=");
+	put_hex (st, state.size);
+	out (st, L" sealed_pages=");
+	put_hex (st, state.sealed_pages);
+	out (st, L" ept_violations=");
+	put_hex (st, state.ept_violations);
+	out (st, L" regions=");
+	put_hex (st, state.region_count);
+	out (st, L"\r\n");
+	if (state.region_count) {
+		out (st, L"    region0: gpa=");
+		put_hex (st, state.regions[0].gpa);
+		out (st, L" npages=");
+		put_hex (st, state.regions[0].npages);
+		out (st, L" kind=");
+		put_hex (st, state.regions[0].kind);
+		out (st, L"\r\n");
+	}
+}
+
 EFI_STATUS
 EFIAPI
 efi_main (EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
@@ -66,6 +244,9 @@ efi_main (EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 	char vendor[13] = {};
 	UINT64 ret;
 	UINT32 *p = (UINT32 *)info_buf;
+	EFI_PHYSICAL_ADDRESS page_addr = 0;
+	volatile UINT64 *page;
+	UINT64 before, after;
 
 	(void)image;
 	out (st, L"hvtest: CPUID 0x40010000\r\n");
@@ -77,8 +258,9 @@ efi_main (EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 	put_ascii (st, vendor);
 	out (st, L"\r\n  eax=");
 	put_hex (st, a);
+	out (st, L"\r\n");
 
-	out (st, L"\r\nhvtest: VMCALL GET_INFO\r\n");
+	out (st, L"hvtest: VMCALL GET_INFO\r\n");
 	ret = vmcall (AC_HC_GET_INFO, (UINT64)(UINTN)info_buf,
 		      sizeof (info_buf));
 	out (st, L"  ret=");
@@ -95,9 +277,79 @@ efi_main (EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 		out (st, L" vendor=");
 		put_ascii (st, (char *)(info_buf + 32));
 	}
-	out (st, L"\r\nhvtest: done\r\n");
+	out (st, L"\r\n");
 
+	if (st->BootServices->AllocatePages (AllocateAnyPages, EfiLoaderData, 1,
+					     &page_addr) != EFI_SUCCESS) {
+		out (st, L"hvtest: AllocatePages failed\r\n");
+		for (;;)
+			__asm__ __volatile__("pause");
+	}
+	page = (volatile UINT64 *)(UINTN)page_addr;
+	*page = 0x1122334455667788ULL;
+
+	out (st, L"hvtest: SEAL_PAGES gpa=");
+	put_hex (st, (UINT64)page_addr);
+	out (st, L" page=");
+	put_hex (st, *page);
+	out (st, L"\r\n");
+
+	seal_req.version = 1;
+	seal_req.count = 1;
+	seal_req.descs[0].gpa = (UINT64)page_addr;
+	seal_req.descs[0].npages = 1;
+	seal_req.descs[0].kind = AC_REGION_TEST;
+	seal_req.descs[0].flags = 0;
+	ret = vmcall (AC_HC_SEAL_PAGES, (UINT64)(UINTN)&seal_req,
+		      sizeof (seal_req));
+	out (st, L"  ret=");
+	put_hex (st, ret);
+	out (st, L"\r\n");
+
+	out (st, L"hvtest: ATTEST before write\r\n");
+	state.version = 0;
+	state.size = 0;
+	ret = vmcall (AC_HC_ATTEST, (UINT64)(UINTN)&state, sizeof (state));
+	out (st, L"  ret=");
+	put_hex (st, ret);
+	out (st, L" sizeof(state)=");
+	put_hex (st, sizeof (state));
+	out (st, L"\r\n");
+	if (ret == 0)
+		print_state (st, "before");
+
+	install_pf_handler ();
+	ac_pf_addr = (UINT64)page_addr;
+	ac_pf_hit = 0;
+	before = *page;
+	ac_denied_write ((void *)page, 0xdeadbeefcafebabeULL);
+	ac_denied_write ((void *)page, 0xfeedfacecafebeefULL);
+	after = *page;
+	restore_pf_handler ();
+
+	out (st, L"hvtest: denied writes\r\n");
+	out (st, L"  pf_hit=");
+	put_hex (st, ac_pf_hit);
+	out (st, L" before=");
+	put_hex (st, before);
+	out (st, L" after=");
+	put_hex (st, after);
+	out (st, L" unchanged=");
+	put_hex (st, before == after);
+	out (st, L"\r\n");
+
+	out (st, L"hvtest: ATTEST after write\r\n");
+	state.version = 0;
+	state.size = 0;
+	ret = vmcall (AC_HC_ATTEST, (UINT64)(UINTN)&state, sizeof (state));
+	out (st, L"  ret=");
+	put_hex (st, ret);
+	out (st, L"\r\n");
+	if (ret == 0)
+		print_state (st, "after");
+
+	out (st, L"hvtest: done\r\n");
 	for (;;)
-		;
+		__asm__ __volatile__("pause");
 	return EFI_SUCCESS;
 }
