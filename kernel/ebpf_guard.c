@@ -977,6 +977,8 @@ static void scan_work_fn(struct work_struct *work)
 
 	ac_link_check();
 	ac_map_integrity_check();
+	ac_dkom_scan();
+	ac_vdso_scan();
 
 	if (scan_interval_sec)
 		schedule_delayed_work(&scan_work, next_scan_delay());

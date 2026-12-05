@@ -42,4 +42,13 @@ void ac_map_integrity_check(void);
 
 int ac_seal_init(void);
 
+int ac_dkom_init(void);
+void ac_dkom_exit(void);
+void ac_dkom_scan(void);
+
+int ac_vdso_init(void);
+void ac_vdso_scan(void);
+
+int ac_vm_init(void);
+
 #endif /* _ANTICHEAT_H */

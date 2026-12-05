@@ -2,10 +2,9 @@
 /*
  * anticheat: thin kernel module.
  *
- * This first slice establishes symbol resolution only. Everything the module
- * is meant to do later -- DKOM audit, VDSO verification, physmap exclusion,
- * eBPF JIT integrity checks -- needs kernel symbols that are not exported to
- * modules, so none of it can be built until this works.
+ * Guards the eBPF layer (JIT images, link identity, map geometry) and runs
+ * the detection that eBPF cannot do for itself: DKOM, VDSO integrity, L3
+ * hypervisor detection, and the HV seal/attestation client.
  */
 #include <linux/init.h>
 #include <linux/kernel.h>
@@ -123,6 +122,9 @@ static int __init anticheat_init(void)
 	ac_link_hold_init();
 	ac_map_integrity_init();
 	ac_hv_init();
+	ac_vm_init();
+	ac_dkom_init();
+	ac_vdso_init();
 	ac_seal_init();
 
 	pr_info("anticheat: loaded\n");
@@ -131,8 +133,9 @@ static int __init anticheat_init(void)
 
 static void __exit anticheat_exit(void)
 {
-	ac_link_hold_exit();
 	ebpf_guard_exit();
+	ac_dkom_exit();
+	ac_link_hold_exit();
 	pr_info("anticheat: unloaded\n");
 }
 
