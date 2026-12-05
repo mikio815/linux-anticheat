@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/mm.h>
+#include <linux/stop_machine.h>
 #include <asm/cpuid/api.h>
 #include <asm/io.h>
 
@@ -42,10 +43,30 @@ bool ac_hv_present(void)
 	return ac_hv_found;
 }
 
+struct seal_work {
+	struct ac_seal_req *req;
+	int ret;
+};
+
+/* stop_machine callback: run the same SEAL_PAGES request on every CPU, so
+ * each vCPU applies the seal to its own EPT before the guest resumes. */
+static int ac_hv_seal_cpu(void *data)
+{
+	struct seal_work *w = data;
+	u64 ret;
+
+	ret = ac_vmcall(AC_HC_SEAL_PAGES, virt_to_phys(w->req),
+			sizeof(*w->req), 0);
+	if ((s64)ret < 0)
+		WRITE_ONCE(w->ret, (int)ret);
+	return 0;
+}
+
 int ac_hv_seal(const struct ac_seal_desc *descs, unsigned int count)
 {
 	struct ac_seal_req *req;
-	u64 ret;
+	struct seal_work work = {};
+	int ret;
 
 	if (!ac_hv_found)
 		return -ENODEV;
@@ -59,11 +80,16 @@ int ac_hv_seal(const struct ac_seal_desc *descs, unsigned int count)
 	req->version = AC_HC_VERSION;
 	req->count = count;
 	memcpy(req->descs, descs, count * sizeof(*descs));
+	work.req = req;
 
-	ret = ac_vmcall(AC_HC_SEAL_PAGES, virt_to_phys(req), sizeof(*req), 0);
+	ret = stop_machine(ac_hv_seal_cpu, &work, NULL);
+	if (ret)
+		work.ret = ret;
+	else
+		ret = READ_ONCE(work.ret);
+
 	kfree(req);
-
-	return (s64)ret < 0 ? (int)ret : 0;
+	return ret;
 }
 
 /*

@@ -1,0 +1,109 @@
+From 3322c48124fe1102088fdd3cfefffac519dc6d08 Mon Sep 17 00:00:00 2001
+From: anticheat <anticheat@localhost>
+Date: Thu, 3 Dec 2026 06:45:24 +0000
+Subject: [PATCH 7/7] anticheat: make repeated seal requests idempotent
+
+---
+ core/x86/anticheat.c | 52 +++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 42 insertions(+), 10 deletions(-)
+
+diff --git a/core/x86/anticheat.c b/core/x86/anticheat.c
+index 9afcabd..5c7f256 100644
+--- a/core/x86/anticheat.c
++++ b/core/x86/anticheat.c
+@@ -115,20 +115,43 @@ ac_hash_range (u64 gpa, u64 npages, u8 *hash)
+ 	return 1;
+ }
+ 
++static bool
++range_covered (u64 gpa, u64 npages)
++{
++	u64 end = gpa + npages * AC_PAGE_SIZE;
++	unsigned int i;
++
++	for (i = 0; i < sealed_count; i++) {
++		u64 start = sealed[i].gpa;
++		u64 rend = start + sealed[i].npages * AC_PAGE_SIZE;
++
++		if (gpa >= start && end <= rend)
++			return true;
++	}
++	return false;
++}
++
+ static int
+-ac_add_seals (const struct ac_seal_desc *descs, unsigned int count)
++ac_add_seals (const struct ac_seal_desc *descs, unsigned int count,
++	      u64 *new_pages)
+ {
+-	unsigned int i, n;
++	unsigned int i, n, added = 0;
+ 	u64 pages = 0;
+ 	int ret = 0;
+ 
++	*new_pages = 0;
+ 	spinlock_lock (&seal_lock);
+ 	n = sealed_count;
+-	if (n + count > AC_MAX_SEAL_REGIONS) {
++	for (i = 0; i < count; i++)
++		if (!range_covered (descs[i].gpa, descs[i].npages))
++			added++;
++	if (n + added > AC_MAX_SEAL_REGIONS) {
+ 		ret = -AC_ENOSPC;
+ 		goto out;
+ 	}
+ 	for (i = 0; i < count; i++) {
++		if (range_covered (descs[i].gpa, descs[i].npages))
++			continue;
+ 		sealed[n].gpa = descs[i].gpa;
+ 		sealed[n].npages = descs[i].npages;
+ 		sealed[n].kind = descs[i].kind;
+@@ -142,6 +165,7 @@ ac_add_seals (const struct ac_seal_desc *descs, unsigned int count)
+ 	__sync_synchronize ();
+ 	sealed_count = n;
+ 	sealed_pages += pages;
++	*new_pages = pages;
+ out:
+ 	spinlock_unlock (&seal_lock);
+ 	return ret;
+@@ -211,6 +235,8 @@ ac_seal_pages (ulong gpa, ulong size)
+ 	struct ac_seal_req *req;
+ 	void *p;
+ 	unsigned int i;
++	u64 new_pages;
++	bool dma_ok;
+ 	int ret;
+ 
+ 	if (size < sizeof (*req))
+@@ -247,15 +273,21 @@ ac_seal_pages (ulong gpa, ulong size)
+ 		}
+ 	}
+ 
+-	ret = ac_add_seals (req->descs, req->count);
++	ret = ac_add_seals (req->descs, req->count, &new_pages);
+ 	if (!ret) {
+-		/* Stop DMA first so a device cannot write between the EPT and
+-		 * IOMMU updates. */
+-		for (i = 0; i < req->count; i++) {
+-			if (iommu_seal_pages (req->descs[i].gpa,
+-					      req->descs[i].npages) > 0)
+-				dma_sealed_pages += req->descs[i].npages;
++		if (new_pages) {
++			/* Stop DMA first so a device cannot write between the
++			 * EPT and IOMMU updates. */
++			dma_ok = false;
++			for (i = 0; i < req->count; i++)
++				if (iommu_seal_pages (req->descs[i].gpa,
++						      req->descs[i].npages) > 0)
++					dma_ok = true;
++			if (dma_ok)
++				dma_sealed_pages += new_pages;
+ 		}
++		/* Repeated per-CPU calls append nothing, but still apply the
++		 * existing global seal list to the current vCPU. */
+ 		anticheat_apply_pending_seals ();
+ 	}
+ 
+-- 
+2.55.0
+
