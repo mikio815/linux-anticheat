@@ -1,7 +1,7 @@
 From 9691b263bd3d6fd6ca30c661d7249578852c9cc6 Mon Sep 17 00:00:00 2001
 From: anticheat <anticheat@localhost>
 Date: Wed, 2 Dec 2026 14:08:49 +0000
-Subject: [PATCH 2/2] dmar: keep the signature until the re-find
+Subject: [PATCH 2/3] dmar: keep the signature until the re-find
 
 ---
  drivers/x86/dmar.c | 2 --

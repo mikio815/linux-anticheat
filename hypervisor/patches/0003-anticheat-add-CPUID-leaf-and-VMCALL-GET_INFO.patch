@@ -1,0 +1,262 @@
+From 8ec4f1bb08afccd11d499a53c701b905983e98df Mon Sep 17 00:00:00 2001
+From: anticheat <anticheat@localhost>
+Date: Thu, 3 Dec 2026 01:38:49 +0000
+Subject: [PATCH 3/3] anticheat: add CPUID leaf and VMCALL GET_INFO
+
+---
+ core/x86/Makefile     |   1 +
+ core/x86/anticheat.c  | 123 ++++++++++++++++++++++++++++++++++++++++++
+ core/x86/anticheat.h  |  32 +++++++++++
+ core/x86/cpuid_pass.c |   4 ++
+ core/x86/svm_main.c   |   3 ++
+ core/x86/vt_main.c    |   3 ++
+ 6 files changed, 166 insertions(+)
+ create mode 100644 core/x86/anticheat.c
+ create mode 100644 core/x86/anticheat.h
+
+diff --git a/core/x86/Makefile b/core/x86/Makefile
+index 3a9be85..d3ca328 100644
+--- a/core/x86/Makefile
++++ b/core/x86/Makefile
+@@ -27,6 +27,7 @@ CFLAGS += $(CFLAGS_EDK2_INC)
+ objs-y += acpi.o
+ objs-y += acpi_dmar.o
+ objs-y += acpi_iohook.o
++objs-y += anticheat.o
+ objs-y += ap.o
+ objs-y += arith.o
+ objs-y += asm.o
+diff --git a/core/x86/anticheat.c b/core/x86/anticheat.c
+new file mode 100644
+index 0000000..8a6c129
+--- /dev/null
++++ b/core/x86/anticheat.c
+@@ -0,0 +1,123 @@
++/*
++ * Anti-cheat hypervisor interface.
++ *
++ * CPUID leaf 0x40000000 identifies the self-HV. VMCALL carries the same
++ * commands as kernel/hypercall.h. GET_INFO is implemented first; the seal
++ * and attestation commands return ENOSYS until the EPT/IOMMU side exists.
++ */
++
++#include <arch/vmmcall.h>
++#include <core/mm.h>
++#include <core/string.h>
++
++#include "../phys.h"
++#include "anticheat.h"
++
++/*
++ * Use a dedicated leaf instead of overwriting 0x40000000. When BitVisor runs
++ * under KVM, the guest still needs KVM's 0x40000000 vendor string for
++ * paravirtual timer/IPI setup. The anti-cheat is identified separately.
++ */
++#define AC_CPUID_LEAF    0x40010000
++#define AC_CPUID_MAX     0x40010001
++#define AC_CPUID_VERSION 0x40010001
++
++#define AC_VENDOR_EBX 0x6e414341	/* "ACAn" */
++#define AC_VENDOR_ECX 0x68436974	/* "tiCh" */
++#define AC_VENDOR_EDX 0x00746165	/* "eat\0" */
++
++#define AC_HASH_SHA256 1
++#define AC_SIG_NONE    0
++#define AC_BUILD_ID    1
++
++#define AC_EINVAL 22
++#define AC_EFAULT 14
++#define AC_ENOSYS 38
++#define AC_EPERM  1
++
++static int
++ac_get_info (ulong gpa, ulong size)
++{
++	struct ac_hv_info info;
++	void *p;
++
++	if (size < sizeof (info))
++		return -AC_EINVAL;
++	if (gpa + size < gpa)
++		return -AC_EINVAL;
++	if (phys_overlapping_with_vmm (gpa, sizeof (info)))
++		return -AC_EPERM;
++
++	p = mapmem_hphys (gpa, sizeof (info), MAPMEM_WRITE);
++	if (!p)
++		return -AC_EFAULT;
++
++	memset (&info, 0, sizeof (info));
++	info.version = AC_HC_VERSION;
++	info.max_regions = AC_MAX_SEAL_REGIONS;
++	info.hash_alg = AC_HASH_SHA256;
++	info.sig_alg = AC_SIG_NONE;
++	info.caps = AC_HC_CAP_SEAL | AC_HC_CAP_ATTEST;
++	info.build_id = AC_BUILD_ID;
++	memcpy (info.vendor, "ACAntiCheat", 11);
++
++	memcpy (p, &info, sizeof (info));
++	unmapmem (p, sizeof (info));
++	return 0;
++}
++
++bool
++anticheat_cpuid (u32 leaf, u32 *a, u32 *b, u32 *c, u32 *d)
++{
++	if (leaf == AC_CPUID_LEAF) {
++		*a = AC_CPUID_MAX;
++		*b = AC_VENDOR_EBX;
++		*c = AC_VENDOR_ECX;
++		*d = AC_VENDOR_EDX;
++		return true;
++	}
++	if (leaf == AC_CPUID_VERSION) {
++		*a = AC_HC_VERSION;
++		*b = AC_HC_CAP_SEAL | AC_HC_CAP_ATTEST;
++		*c = AC_BUILD_ID;
++		*d = 0;
++		return true;
++	}
++	return false;
++}
++
++bool
++anticheat_vmcall (void)
++{
++	ulong cmd, arg0, arg1;
++	int ret;
++
++	vmmcall_arch_read_arg (0, &cmd);
++	if (cmd < 0x41430000 || cmd > 0x414300ff)
++		return false;
++
++	if (vmmcall_arch_caller_user ()) {
++		vmmcall_arch_write_ret (-AC_EPERM);
++		return true;
++	}
++
++	vmmcall_arch_read_arg (1, &arg0);
++	vmmcall_arch_read_arg (2, &arg1);
++
++	switch (cmd) {
++	case AC_HC_GET_INFO:
++		ret = ac_get_info (arg0, arg1);
++		break;
++	case AC_HC_SEAL_PAGES:
++	case AC_HC_ATTEST:
++	case AC_HC_GET_PUBKEY:
++		ret = -AC_ENOSYS;
++		break;
++	default:
++		ret = -AC_EINVAL;
++		break;
++	}
++
++	vmmcall_arch_write_ret (ret);
++	return true;
++}
+diff --git a/core/x86/anticheat.h b/core/x86/anticheat.h
+new file mode 100644
+index 0000000..d293aac
+--- /dev/null
++++ b/core/x86/anticheat.h
+@@ -0,0 +1,32 @@
++#ifndef _CORE_X86_ANTICHEAT_H
++#define _CORE_X86_ANTICHEAT_H
++
++#include <core/types.h>
++
++#define AC_HC_VERSION 1
++
++#define AC_HC_GET_INFO   0x41430001
++#define AC_HC_SEAL_PAGES 0x41430002
++#define AC_HC_ATTEST     0x41430003
++#define AC_HC_GET_PUBKEY 0x41430004
++
++#define AC_HC_CAP_SEAL   (1ULL << 0)
++#define AC_HC_CAP_ATTEST (1ULL << 1)
++
++#define AC_MAX_SEAL_REGIONS 128
++
++struct ac_hv_info {
++	u32 version;
++	u32 max_regions;
++	u32 hash_alg;
++	u32 sig_alg;
++	u64 caps;
++	u32 build_id;
++	u32 reserved;
++	char vendor[12];
++};
++
++bool anticheat_cpuid (u32 leaf, u32 *a, u32 *b, u32 *c, u32 *d);
++bool anticheat_vmcall (void);
++
++#endif
+diff --git a/core/x86/cpuid_pass.c b/core/x86/cpuid_pass.c
+index d8d2c05..3b49c17 100644
+--- a/core/x86/cpuid_pass.c
++++ b/core/x86/cpuid_pass.c
+@@ -30,6 +30,7 @@
+ 
+ #include <core/config.h>
+ #include <core/initfunc.h>
++#include "anticheat.h"
+ #include "asm.h"
+ #include "constants.h"
+ #include "current.h"
+@@ -40,6 +41,9 @@ do_cpuid_pass (u32 ia, u32 ic, u32 *oa, u32 *ob, u32 *oc, u32 *od)
+ 	u32 tmpa, tmpb, tmpc, tmpd;
+ 	ulong cr4;
+ 
++	if (anticheat_cpuid (ia, oa, ob, oc, od))
++		return;
++
+ 	if (ia < CPUID_EXT_0)
+ 		asm_cpuid (0, 0, &tmpa, &tmpb, &tmpc, &tmpd);
+ 	else
+diff --git a/core/x86/svm_main.c b/core/x86/svm_main.c
+index 8b747b4..072f729 100644
+--- a/core/x86/svm_main.c
++++ b/core/x86/svm_main.c
+@@ -36,6 +36,7 @@
+ #include <core/printf.h>
+ #include <core/thread.h>
+ #include "../vmmcall.h"
++#include "anticheat.h"
+ #include "asm.h"
+ #include "constants.h"
+ #include "cpu_emul.h"
+@@ -634,6 +635,8 @@ static void
+ do_vmmcall (void)
+ {
+ 	advance_rip_to_next (current->u.svm.vi.vmcb, 3);
++	if (anticheat_vmcall ())
++		return;
+ 	vmmcall ();
+ }
+ 
+diff --git a/core/x86/vt_main.c b/core/x86/vt_main.c
+index 6b8f4c3..1358016 100644
+--- a/core/x86/vt_main.c
++++ b/core/x86/vt_main.c
+@@ -38,6 +38,7 @@
+ #include <core/thread.h>
+ #include "../vmmcall.h"
+ #include "../vmmcall_status.h"
++#include "anticheat.h"
+ #include "asm.h"
+ #include "constants.h"
+ #include "convert.h"
+@@ -401,6 +402,8 @@ static void
+ do_vmcall (void)
+ {
+ 	add_ip ();
++	if (anticheat_vmcall ())
++		return;
+ 	vmmcall ();
+ }
+ 
+-- 
+2.55.0
+

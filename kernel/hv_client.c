@@ -19,6 +19,9 @@
 #include "anticheat.h"
 #include "hypercall.h"
 
+#define AC_CPUID_LEAF     0x40010000
+#define AC_CPUID_FALLBACK 0x40000000
+
 static bool ac_hv_found;
 static struct ac_hv_info ac_hv_info;
 
@@ -69,10 +72,18 @@ int ac_hv_init(void)
 	char vendor[13] = {};
 	u64 ret;
 
-	cpuid_count(0x40000000, 0, &eax, &ebx, &ecx, &edx);
+	cpuid_count(AC_CPUID_LEAF, 0, &eax, &ebx, &ecx, &edx);
 	memcpy(vendor, &ebx, 4);
 	memcpy(vendor + 4, &ecx, 4);
 	memcpy(vendor + 8, &edx, 4);
+
+	if (memcmp(vendor, "ACAntiCheat", 11) != 0) {
+		/* Compatibility with an HV that used the old leaf. */
+		cpuid_count(AC_CPUID_FALLBACK, 0, &eax, &ebx, &ecx, &edx);
+		memcpy(vendor, &ebx, 4);
+		memcpy(vendor + 4, &ecx, 4);
+		memcpy(vendor + 8, &edx, 4);
+	}
 
 	if (memcmp(vendor, "ACAntiCheat", 11) != 0) {
 		pr_info("anticheat: self HV not present (CPUID vendor=%s)\n",
